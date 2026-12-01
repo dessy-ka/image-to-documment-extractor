@@ -105,10 +105,10 @@ flowchart LR
 | `_write_cell(ws, row, column, value)` | Writes a cell, forcing strings to text so they never become formulas or error values. |
 | `_parse_numeric_cell(raw)` | Converts only clear numbers (comma-grouped thousands, point decimals, one optional `GHS`, `GH₵`, `GH¢`, `₵`, `$`, `€` or `£` mark, minus or accounting brackets) to `(int/float, format)`. Leading-zero codes, long identifiers, more than 15 significant digits and anything ambiguous stay `str`. |
 | `build_excel(payload)` | Generates styled `.xlsx` with `#1F4E78` navy headers, bold white text, numeric formatting, and auto-fitted column widths (max `45`). |
-| `_strip_table_borders(table)` | Removes all `w:tblBorders` XML borders for borderless `split_row` tables. |
-| `_set_cell_padding(cell, ...)` | Sets `w:tcMar` cell padding in `dxa`. |
-| `_shade_cell(cell, hex_color)` | Applies `w:shd` background fill to table header cells. |
-| `build_word(payload)` | Generates `.docx` with `Calibri 11pt` default font, page breaks between pages, aligned paragraphs, borderless 2-column `split_row` tables, and `Table Grid` embedded tables. |
+| `_strip_table_borders(table)` | Replaces the table's borders with none, inserted in schema order after the table width. |
+| `_set_cell_padding(cell, ...)` | Sets `w:tcMar` cell padding in `dxa`, in schema order. |
+| `_shade_cell(cell, hex_color)` | Applies `w:shd` (`w:val="clear"`) background fill to header cells, in schema order. |
+| `build_word(payload)` | Generates `.docx` with `Calibri 11pt` default font, page breaks between pages, aligned paragraphs, borderless 2-column tables (one per run of `split_row` blocks, half the text width per column), and `Table Grid` embedded tables. |
 
 ---
 

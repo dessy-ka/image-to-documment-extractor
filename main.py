@@ -984,7 +984,18 @@ def _strip_table_borders(table: Any) -> None:
         '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
         "</w:tblBorders>"
     )
-    tbl_pr.append(borders)
+    # Schema order matters to Word: borders come after the table width, indent
+    # and alignment, and before shading, layout and cell margins.
+    after = [
+        tbl_pr.find(qn(f"w:{name}"))
+        for name in ("tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize",
+                     "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd")
+    ]
+    anchor = next((el for el in reversed(after) if el is not None), None)
+    if anchor is not None:
+        anchor.addnext(borders)
+    else:
+        tbl_pr.insert(0, borders)
 
 
 def _set_cell_padding(cell: Any, top: int = 80, bottom: int = 80, left: int = 120, right: int = 120) -> None:
@@ -995,12 +1006,27 @@ def _set_cell_padding(cell: Any, top: int = 80, bottom: int = 80, left: int = 12
         node.set(qn("w:w"), str(val))
         node.set(qn("w:type"), "dxa")
         tc_mar.append(node)
-    tc_pr.append(tc_mar)
+    # tcMar precedes textDirection, tcFitText, vAlign and hideMark in the schema.
+    later = [tc_pr.find(qn(f"w:{n}")) for n in ("textDirection", "tcFitText", "vAlign", "hideMark")]
+    later = [el for el in later if el is not None]
+    if later:
+        later[0].addprevious(tc_mar)
+    else:
+        tc_pr.append(tc_mar)
 
 
 def _shade_cell(cell: Any, hex_color: str) -> None:
-    shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>')
-    cell._tc.get_or_add_tcPr().append(shading)
+    shading = parse_xml(
+        f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{hex_color}"/>'
+    )
+    tc_pr = cell._tc.get_or_add_tcPr()
+    # shd follows tcW, gridSpan, vMerge and tcBorders, and precedes everything else.
+    before = [tc_pr.find(qn(f"w:{n}")) for n in ("tcW", "gridSpan", "hMerge", "vMerge", "tcBorders")]
+    before = [el for el in before if el is not None]
+    if before:
+        before[-1].addnext(shading)
+    else:
+        tc_pr.insert(0, shading)
 
 
 def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
@@ -1019,36 +1045,55 @@ def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
         "right": WD_ALIGN_PARAGRAPH.RIGHT,
     }
 
+    section = doc.sections[0]
+    half_width = (section.page_width - section.left_margin - section.right_margin) // 2
+
+    def add_split_rows(group: list[ProseBlock]) -> None:
+        """One borderless table for a run of split rows, so Word does not merge them."""
+        tbl = doc.add_table(rows=len(group), cols=2)
+        tbl.autofit = False
+        _strip_table_borders(tbl)
+        for row_idx, item in enumerate(group):
+            for col_idx, (text, align) in enumerate(
+                ((item.left_text, WD_ALIGN_PARAGRAPH.LEFT), (item.right_text, WD_ALIGN_PARAGRAPH.RIGHT))
+            ):
+                cell = tbl.cell(row_idx, col_idx)
+                cell.width = half_width
+                para = cell.paragraphs[0]
+                para.alignment = align
+                para.paragraph_format.space_after = Pt(4)
+                para.add_run(text)
+
+    def table_before() -> bool:
+        body = doc.element.body
+        last = [el for el in body if el.tag != qn("w:sectPr")][-1:] or [None]
+        return last[0] is not None and last[0].tag == qn("w:tbl")
+
     for page_idx, blocks in enumerate(payload.pages):
         if page_idx > 0:
             doc.add_page_break()
 
-        for block in blocks:
+        pending: list[ProseBlock] = []
+        for block in [*blocks, None]:
+            if block is not None and block.kind == "split_row":
+                pending.append(block)
+                continue
+            if pending:
+                if table_before():
+                    doc.add_paragraph().paragraph_format.space_after = Pt(0)
+                add_split_rows(pending)
+                pending = []
+            if block is None:
+                break
+            if block.kind == "table" and table_before():
+                doc.add_paragraph().paragraph_format.space_after = Pt(0)
+
             if block.kind == "single":
                 p = doc.add_paragraph()
                 p.alignment = align_map.get(block.alignment, WD_ALIGN_PARAGRAPH.LEFT)
                 p.paragraph_format.space_after = Pt(6)
                 run = p.add_run(block.text)
                 run.bold = block.is_bold
-
-            elif block.kind == "split_row":
-                tbl = doc.add_table(rows=1, cols=2)
-                tbl.autofit = False
-                _strip_table_borders(tbl)
-                left_cell = tbl.cell(0, 0)
-                right_cell = tbl.cell(0, 1)
-                left_cell.width = Inches(3.25)
-                right_cell.width = Inches(3.25)
-
-                lp = left_cell.paragraphs[0]
-                lp.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                lp.paragraph_format.space_after = Pt(4)
-                lp.add_run(block.left_text)
-
-                rp = right_cell.paragraphs[0]
-                rp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                rp.paragraph_format.space_after = Pt(4)
-                rp.add_run(block.right_text)
 
             elif block.kind == "table":
                 headers = block.table_headers or []

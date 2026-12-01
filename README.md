@@ -29,6 +29,7 @@ A stateless, in-memory web application that converts **1–15 document images** 
 | Text outside a table | `Page_Notes` sheet in Excel, saved as text; paragraphs above the table in Word, including text printed below it. |
 | Replaced page | Its rows, notes or paragraphs are inserted in page order. Later pages without headings move under it when the column count fits. In an unusual mix of tables, check where those rows landed. |
 | Short table row (Word) | Padded with blank cells. |
+| Word layout | Consecutive two-sided lines (`split_row`) share one borderless table sized to the page's text width, and tables are never placed back to back. |
 | Empty or unreadable page | Listed in `failed_pages` and not counted as processed. Unreadable pages rely on the model's judgement, so still compare results with the photo. |
 
 ---
