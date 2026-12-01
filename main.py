@@ -37,6 +37,8 @@ MultiPartParser.spool_max_size = MAX_FILE_SIZE_BYTES + 1024 * 1024
 RATE_LIMIT_REQUESTS = 15
 RATE_LIMIT_WINDOW_SECONDS = 60
 GEMINI_CONCURRENCY = 5
+GEMINI_TIMEOUT_SECONDS = 90
+RETRY_DELAYS = (1.0, 3.0)  # seconds before each retry of a temporary error
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
 # Guard against decompression bombs in Pillow
@@ -183,8 +185,16 @@ def _validate_and_normalize_image(raw_bytes: bytes) -> bytes:
 
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img_check:
+            if img_check.width * img_check.height > Image.MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    "Image is too large (over 40 megapixels). Resize it and try again."
+                )
             img_check.verify()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except ValueError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Image is too large (over 40 megapixels). Resize it and try again.") from exc
+    except (UnidentifiedImageError, SyntaxError, OSError) as exc:
         raise ValueError("File is not a valid or supported image.") from exc
 
     try:
@@ -203,7 +213,7 @@ def _validate_and_normalize_image(raw_bytes: bytes) -> bytes:
             out_buf = io.BytesIO()
             rgb.save(out_buf, format="JPEG", quality=90)
             return out_buf.getvalue()
-    except (OSError, ValueError) as exc:
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
         raise ValueError(f"Failed to decode or normalize image: {exc}") from exc
 
 
@@ -277,6 +287,13 @@ def _format_gemini_error(exc: Exception) -> str:
     return msg[:240] if len(msg) > 240 else msg
 
 
+def _is_temporary(exc: Exception) -> bool:
+    """True for errors that usually clear up: busy servers and timeouts."""
+    if getattr(exc, "code", None) in (429, 500, 502, 503, 504):
+        return True
+    return "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower()
+
+
 async def _extract_single_page(
     client: genai.Client,
     semaphore: asyncio.Semaphore,
@@ -286,24 +303,46 @@ async def _extract_single_page(
     mode: Literal["auto", "excel", "word"],
 ) -> PageExtractionResult:
     prompt = _build_extraction_prompt(mode)
-    async with semaphore:
-        response = await client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=PageExtractionResult,
-                temperature=0.1,
-            ),
-        )
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            async with semaphore:
+                response = await client.aio.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=[
+                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=PageExtractionResult,
+                    ),
+                )
+            break
+        except Exception as exc:
+            if attempt == len(RETRY_DELAYS) or not _is_temporary(exc):
+                raise
+            logger.warning("Page %d: temporary error %r, retrying", page_index + 1, exc)
+            await asyncio.sleep(RETRY_DELAYS[attempt])
 
+    return _read_response(response, page_index, filename)
+
+
+def _read_response(response: Any, page_index: int, filename: str) -> PageExtractionResult:
+    for candidate in getattr(response, "candidates", None) or []:
+        reason = str(getattr(candidate, "finish_reason", "") or "").upper()
+        if "MAX_TOKENS" in reason:
+            raise ValueError(
+                "The page has too much text for one reply, so the answer was cut off."
+            )
     if response.parsed is not None and isinstance(response.parsed, PageExtractionResult):
         return response.parsed
     if response.text:
-        return PageExtractionResult.model_validate_json(response.text)
+        try:
+            return PageExtractionResult.model_validate_json(response.text)
+        except ValidationError as exc:
+            raise ValueError(
+                "The model's reply could not be read (it may have been cut off). Try again."
+            ) from exc
     raise ValueError(f"Empty response from Gemini for page {page_index + 1} ({filename}).")
 
 
@@ -831,7 +870,7 @@ def _insert_replacement(
 
 
 def _sanitize_sheet_name(name: str, existing: set[str]) -> str:
-    cleaned = INVALID_SHEET_CHARS_RE.sub("_", name.strip()) or "Sheet"
+    cleaned = INVALID_SHEET_CHARS_RE.sub("_", _xml_safe(name).strip()) or "Sheet"
     base = cleaned[:31]
     candidate = base
     counter = 2
@@ -903,12 +942,21 @@ def _parse_numeric_cell(raw: str) -> tuple[Any, Optional[str]]:
     return value, "#,##0" if grouped else None
 
 
+# Characters XML 1.0 cannot hold; they make Excel and Word files fail to save or open.
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _xml_safe(value: Any) -> Any:
+    return _XML_ILLEGAL.sub("", value) if isinstance(value, str) else value
+
+
 def _write_cell(ws: Any, row: int, column: int, value: Any) -> Any:
     """Write a value, keeping text as text.
 
     openpyxl would otherwise treat text starting "=" as a formula, and text such
     as "#N/A" as an error value.
     """
+    value = _xml_safe(value)
     cell = ws.cell(row=row, column=column, value=value)
     if isinstance(value, str):
         cell.data_type = "s"
@@ -1070,7 +1118,7 @@ def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
                 para = cell.paragraphs[0]
                 para.alignment = align
                 para.paragraph_format.space_after = Pt(4)
-                para.add_run(text)
+                para.add_run(_xml_safe(text))
 
     def table_before() -> bool:
         body = doc.element.body
@@ -1100,7 +1148,7 @@ def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
                 p = doc.add_paragraph()
                 p.alignment = align_map.get(block.alignment, WD_ALIGN_PARAGRAPH.LEFT)
                 p.paragraph_format.space_after = Pt(6)
-                run = p.add_run(block.text)
+                run = p.add_run(_xml_safe(block.text))
                 run.bold = block.is_bold
 
             elif block.kind == "table":
@@ -1127,7 +1175,7 @@ def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
                         p = cell.paragraphs[0]
                         p.paragraph_format.space_after = Pt(2)
                         val = headers[col_idx] if col_idx < len(headers) else ""
-                        run = p.add_run(str(val))
+                        run = p.add_run(_xml_safe(str(val)))
                         run.bold = True
                     row_cursor = 1
 
@@ -1138,7 +1186,7 @@ def build_word(payload: MergedDocumentPayload) -> io.BytesIO:
                         p = cell.paragraphs[0]
                         p.paragraph_format.space_after = Pt(2)
                         val = row_vals[col_idx] if col_idx < len(row_vals) else ""
-                        p.add_run(str(val))
+                        p.add_run(_xml_safe(str(val)))
 
                 spacer = doc.add_paragraph()
                 spacer.paragraph_format.space_after = Pt(6)
@@ -1174,12 +1222,10 @@ def _require_api_key() -> str:
 
 
 async def _read_image_upload(upload: UploadFile, filename: str) -> bytes:
-    raw = await upload.read()
+    """Read an upload; raises ValueError (a failed page, not a failed batch) if too big."""
+    raw = await upload.read(MAX_FILE_SIZE_BYTES + 1)
     if len(raw) > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File '{filename}' exceeds the 10 MB per-image limit.",
-        )
+        raise ValueError(f"File '{filename}' exceeds the 10 MB per-image limit.")
     return raw
 
 
@@ -1225,9 +1271,10 @@ async def extract_documents(
 
     for idx, upload in enumerate(files):
         fname = upload.filename or f"page_{idx + 1}.jpg"
-        raw = await _read_image_upload(upload, fname)
         try:
-            normalized_bytes = _validate_and_normalize_image(raw)
+            raw = await _read_image_upload(upload, fname)
+            # Decoding is slow for big images: keep it off the event loop.
+            normalized_bytes = await asyncio.to_thread(_validate_and_normalize_image, raw)
             prepared_images.append((idx, fname, normalized_bytes))
         except ValueError as exc:
             failed_pages.append(
@@ -1243,7 +1290,10 @@ async def extract_documents(
             },
         )
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_SECONDS * 1000),
+    )
     semaphore = asyncio.Semaphore(GEMINI_CONCURRENCY)
 
     tasks = [
@@ -1341,15 +1391,18 @@ async def replace_page(
 
     failed = f"Page {page_index + 1} could not be re-extracted."
     fname = file.filename or f"page_{page_index + 1}.jpg"
-    raw = await _read_image_upload(file, fname)
     try:
-        image = _validate_and_normalize_image(raw)
+        raw = await _read_image_upload(file, fname)
+        image = await asyncio.to_thread(_validate_and_normalize_image, raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"{failed} {exc}") from exc
 
     try:
         page = await _extract_single_page(
-            genai.Client(api_key=api_key),
+            genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_SECONDS * 1000),
+    ),
             asyncio.Semaphore(1),
             page_index,
             fname,
@@ -1378,11 +1431,11 @@ async def export_document(payload: MergedDocumentPayload) -> StreamingResponse:
     clean_slug = _sanitize_filename(payload.filename)
 
     if payload.output_format == "excel":
-        buf = build_excel(payload)
+        buf = await asyncio.to_thread(build_excel, payload)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
     else:
-        buf = build_word(payload)
+        buf = await asyncio.to_thread(build_word, payload)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ext = "docx"
 

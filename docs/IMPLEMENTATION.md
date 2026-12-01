@@ -49,7 +49,7 @@ flowchart LR
   - `text`, `alignment` (`"left" | "center" | "right"`), `is_bold` (for `"single"`)
   - `left_text`, `right_text` (for `"split_row"`)
   - `table_headers`, `table_rows` (for `"table"`)
-- **`PageExtractionResult`**: Structured schema enforced on Gemini's JSON output (`temperature=0.1`).
+- **`PageExtractionResult`**: Structured schema enforced on Gemini's JSON output (the model's default temperature is used).
   - `layout_type`: `"tabular" | "prose"`
   - `suggested_filename`: `str`
   - `headers`, `rows` (populated for `"tabular"`)
@@ -70,7 +70,7 @@ flowchart LR
 - **`GET /` (`serve_index`)**: Serves `static/index.html` via `FileResponse` (with `/static` mounted for `static/tailwind.js`).
 - **`POST /extract` (`extract_documents`)**:
   - Accepts `files: list[UploadFile]` and `mode: Literal["auto", "excel", "word"] = "auto"`.
-  - Enforces rate limiting (`429`), `GEMINI_API_KEY` presence (`500`), batch size (`400`), and per-file size (`413`).
+  - Enforces rate limiting (`429`), `GEMINI_API_KEY` presence (`500`), batch size (`400`) and total request size (`413`). A file over 10 MB, an image over 40 megapixels or a damaged image fails only its own page.
   - Validates magic bytes and normalizes EXIF orientation in memory; records per-page failures in `failed_pages` (returns `422` if all pages fail).
   - Resolves `output_format` from `mode` or majority vote across valid pages (defaulting to `"excel"` on ties) and merges all valid pages.
 - **`POST /replace-page` (`replace_page`)**:
@@ -88,7 +88,7 @@ flowchart LR
 | `_sanitize_filename(name, fallback)` | Produces a safe filename slug (max 80 chars). |
 | `_validate_and_normalize_image(raw_bytes)` | Runs `Image.verify()`, re-opens image, applies `ImageOps.exif_transpose()`, flattens alpha onto white, and exports JPEG bytes (`quality=90`). |
 | `_build_extraction_prompt(mode)` | Builds mode-specific OCR instructions (`auto`, `excel`, `word`). |
-| `_extract_single_page(...)` | Calls `client.aio.models.generate_content` under `asyncio.Semaphore(5)` and parses `PageExtractionResult`. |
+| `_extract_single_page(...)` | Calls `client.aio.models.generate_content` under `asyncio.Semaphore(5)`, retries temporary errors (429, 5xx, timeouts) after 1 s and 3 s, uses a 90 s timeout, and parses `PageExtractionResult`. A cut-off or unreadable reply raises a readable error. |
 | `_page_problem(page)` | Returns the reason a page produced nothing usable (unreadable or empty), so it is listed in `failed_pages`. |
 | `_fit_table(headers, rows)` | Gives headings and rows one width, adding `Column_N` headings rather than cutting off cells. |
 | `_remove_repeated_table(page)` | Drops one copy when the model returns the same table both at top level and as a block. |
@@ -102,6 +102,7 @@ flowchart LR
 | `_claim_continuations(...)`, `_settle_first_sheet(sheets)` | After a replacement, move following unheaded pages under the new table and restore the first sheet's role. |
 | `_insert_replacement(document, page_index, page)` | Puts a re-extracted page into an existing Word or Excel document. |
 | `_sanitize_sheet_name(name, existing)` | Strips `: \ / ? * [ ]`, caps at 31 chars, and deduplicates worksheet names. |
+| `_xml_safe(value)` | Removes control characters that cannot be stored in `.xlsx` or `.docx` files. |
 | `_write_cell(ws, row, column, value)` | Writes a cell, forcing strings to text so they never become formulas or error values. |
 | `_parse_numeric_cell(raw)` | Converts only clear numbers (comma-grouped thousands, point decimals, one optional `GHS`, `GH₵`, `GH¢`, `₵`, `$`, `€` or `£` mark, minus or accounting brackets) to `(int/float, format)`. Leading-zero codes, long identifiers, more than 15 significant digits and anything ambiguous stay `str`. |
 | `build_excel(payload)` | Generates styled `.xlsx` with `#1F4E78` navy headers, bold white text, numeric formatting, and auto-fitted column widths (max `45`). |
