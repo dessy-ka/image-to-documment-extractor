@@ -37,7 +37,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `MAX_BATCH_SIZE` | `15` | Maximum images per `/extract` request |
 | `MAX_FILE_SIZE_BYTES` | `10 * 1024 * 1024` (10 MB) | Maximum raw size per uploaded image |
-| `RATE_LIMIT_REQUESTS` | `15` | Max `/extract` requests per IP per window |
+| `RATE_LIMIT_REQUESTS` | `15` | Max `/extract` and `/replace-page` requests per IP per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window duration in seconds |
 | `GEMINI_CONCURRENCY` | `5` | Max concurrent `gemini-2.5-flash` calls |
 | `GEMINI_MODEL` | `"gemini-3.8-flash"` (overridable via `GEMINI_MODEL` env var) | Vision OCR model |
@@ -56,13 +56,15 @@ flowchart LR
   - `blocks`: `list[ProseBlock]` (populated for `"prose"`)
   - `notes`: `list[str]`, text outside the table on a tabular page
   - `is_readable`, `unreadable_reason`: set when the page cannot be read reliably
-- **`ExcelSheetPayload`**: `sheet_name`, `headers`, `rows`.
+- **`ExcelSheetPayload`**: `sheet_name`, `headers`, `rows`, plus where the content came from: `kind` (`"table" | "text" | "notes"`), `headings` (as printed), `source_page`, `row_pages` (page of each row) and `continued_pages` (pages that had no headings). Page numbers start at 1.
+- Table cells accept `null` and read it as a blank cell.
 - **`PageError`**: `page_index`, `filename`, `reason`.
 - **`MergedDocumentPayload`**: Shared contract returned by `POST /extract` and accepted by `POST /export`.
   - `output_format`: `"excel" | "word"`
   - `filename`, `pages_processed`, `failed_pages`
   - `sheets`: `Optional[list[ExcelSheetPayload]]`
   - `pages`: `Optional[list[list[ProseBlock]]]`
+  - `page_numbers`: `list[int]`, the page of each entry in `pages`
 
 ### API Endpoints
 - **`GET /` (`serve_index`)**: Serves `static/index.html` via `FileResponse` (with `/static` mounted for `static/tailwind.js`).
@@ -71,6 +73,10 @@ flowchart LR
   - Enforces rate limiting (`429`), `GEMINI_API_KEY` presence (`500`), batch size (`400`), and per-file size (`413`).
   - Validates magic bytes and normalizes EXIF orientation in memory; records per-page failures in `failed_pages` (returns `422` if all pages fail).
   - Resolves `output_format` from `mode` or majority vote across valid pages (defaulting to `"excel"` on ties) and merges all valid pages.
+- **`POST /replace-page` (`replace_page`)**:
+  - Accepts `file`, `page_index` and `document` (JSON sent as a file part, because plain form fields are limited to 1 MB).
+  - Only a page listed in `failed_pages` can be replaced (`400`). A bad image, model error or empty page returns `422` with a readable reason and changes nothing.
+  - Inserts the page into the supplied document in page order, keeping edits, and returns the document.
 - **`POST /export` (`export_document`)**:
   - Accepts `MergedDocumentPayload` JSON, generates `.xlsx` or `.docx` in `io.BytesIO`, and streams it with `StreamingResponse` and `Content-Disposition: attachment`.
 
@@ -90,7 +96,11 @@ flowchart LR
 | `_headers_match(h1, h2)` | Case-insensitive stripped comparison of two header lists. |
 | `_prose_to_sheets(blocks, page_num)` | Converts prose/embedded-table blocks into `ExcelSheetPayload` items when a mixed batch resolves to Excel. |
 | `_merge_excel_pages(valid_pages)` | Merges matching-schema pages into `Extracted_Records` (deduplicating repeated header rows), joins pages without headings to the previous table of the same width, places distinct schemas on `Page_<N>` sheets and puts notes on `Page_Notes`. |
-| `_merge_word_pages(valid_pages)` | Groups each page's content: notes as paragraphs, any top-level table as a `table` block, then its `ProseBlock` list. |
+| `_merge_word_pages(valid_pages)` | Groups each page's content: notes as paragraphs, any top-level table as a `table` block, then its `ProseBlock` list. Table rows are padded to one width. |
+| `_add_excel_page(sheets, page, page_num, last_table)` | Merges one page into the sheets. Used both by `_merge_excel_pages` and by page replacement, where the page arrives out of order. |
+| `_insert_rows(...)`, `_place_sheet(...)` | Put rows and new sheets in page order. |
+| `_claim_continuations(...)`, `_settle_first_sheet(sheets)` | After a replacement, move following unheaded pages under the new table and restore the first sheet's role. |
+| `_insert_replacement(document, page_index, page)` | Puts a re-extracted page into an existing Word or Excel document. |
 | `_sanitize_sheet_name(name, existing)` | Strips `: \ / ? * [ ]`, caps at 31 chars, and deduplicates worksheet names. |
 | `_write_cell(ws, row, column, value)` | Writes a cell, forcing strings to text so they never become formulas or error values. |
 | `_parse_numeric_cell(raw)` | Converts only clear numbers (comma-grouped thousands, point decimals, one optional `GHS`, `GH₵`, `GH¢`, `₵`, `$`, `€` or `£` mark, minus or accounting brackets) to `(int/float, format)`. Leading-zero codes, long identifiers, more than 15 significant digits and anything ambiguous stay `str`. |
@@ -111,13 +121,14 @@ Built with **Tailwind CSS** (local `static/tailwind.js`) and state-driven Vanill
 
 ### Stage 1 — Queue & Image Optimization
 - `compressImage(file)` — Resizes images exceeding `1600px` on the longest edge via offscreen `<canvas>` and exports JPEG at `85%` quality.
-- `handleFiles(fileList)` — Enforces the 15-image queue cap and appends compressed items.
+- `handleFiles(fileList)` — Enforces the 15-image queue cap and appends compressed items. The drop area and the Select Images and Camera Photo buttons open hidden file inputs.
 - `renderQueue()`, `removeQueueItem(idx)`, `moveQueueItem(idx, delta)`, `clearQueue()`, `setMode(mode)` — Manage the thumbnail strip, page order, and format mode (`auto`, `excel`, `word`).
-- `runExtraction()` — Posts `FormData` to `POST /extract` and transitions to Stage 2.
+- `runExtraction()` — Posts `FormData` to `POST /extract` and transitions to Stage 2. `setExtracting()` locks the queue until the response arrives; extraction also waits while images are being prepared.
+- `request(url, options, fallback)`, `describeError(detail, fallback)` — Shared fetch with readable error messages.
 
 ### Stage 2 — Split-View Preview & Interactive Editing
 - `enterStage2()`, `renderReferenceImage()`, `prevRefPage()`, `nextRefPage()`, `setMobileTab(tab)` — Renders the desktop split-view (reference image + editor) and mobile tab switcher.
-- `renderFailedBanner()`, `dismissFailedBanner()`, `replaceFailedPage(pageIndex, failedArrIdx, inputEl)` — Displays per-page OCR errors and allows replacing/re-extracting individual failed pages in place.
+- `renderFailedBanner()`, `dismissFailedBanner()`, `chooseReplacement(pageIndex)`, `replaceFailedPage(pageIndex, file)` — Displays per-page OCR errors and sends a new photo to `POST /replace-page`. `setReplacing()` locks the editor until it answers.
 - **Excel Editor:** `renderExcelEditor()`, `switchSheet(idx)`, `updateExcelHeader(cIdx, val)`, `updateExcelCell(rIdx, cIdx, val)`, `addExcelRow()`, `deleteExcelRow(rIdx)`, `addExcelColumn()`.
 - **Word Editor:** `renderWordEditor()`, `renderWordBlock(pIdx, bIdx, block)`, `updateWordText(...)`, `setWordAlign(...)`, `toggleWordBold(...)`, `deleteWordBlock(...)`, `addWordParagraph(...)`, `updateSplitRow(...)`, `updateWordTableHeader(...)`, `updateWordTableCell(...)`, `addWordTableRow(...)`, `deleteWordTableRow(...)`.
 

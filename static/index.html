@@ -161,19 +161,20 @@
             </div>
 
             <div class="flex flex-wrap items-center gap-3 shrink-0 w-full sm:w-auto">
-              <label class="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-cobalt hover:bg-cobalt-hover active:scale-[0.98] text-ui-surface text-sm font-semibold cursor-pointer transition-all duration-150">
+              <button type="button" onclick="document.getElementById('file-input').click()" class="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-cobalt hover:bg-cobalt-hover active:scale-[0.98] text-ui-surface text-sm font-semibold transition-all duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt">
                 <i data-lucide="image-plus" class="w-4 h-4"></i>
                 <span>Select Images</span>
-                <input id="file-input" type="file" accept="image/*" multiple class="hidden" />
-              </label>
-              <label id="camera-btn" class="hidden flex-1 sm:flex-initial items-center justify-center gap-2 px-5 py-3 rounded-lg bg-ui-surface hover:bg-ui-focus active:scale-[0.98] text-ink-primary text-sm font-semibold cursor-pointer border border-line-strong transition-all duration-150">
+              </button>
+              <button type="button" id="camera-btn" onclick="document.getElementById('camera-input').click()" class="hidden flex-1 sm:flex-initial items-center justify-center gap-2 px-5 py-3 rounded-lg bg-ui-surface hover:bg-ui-focus active:scale-[0.98] text-ink-primary text-sm font-semibold border border-line-strong transition-all duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt">
                 <i data-lucide="camera" class="w-4 h-4 text-ink-secondary"></i>
                 <span>Camera Photo</span>
-                <input id="camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
-              </label>
+              </button>
             </div>
           </div>
         </div>
+        <!-- Opened by the buttons and drop area above; outside it so their clicks do not loop. -->
+        <input id="file-input" type="file" accept="image/*" multiple class="hidden" />
+        <input id="camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
 
         <!-- Output Format & Primary Action Bar -->
         <div class="pt-4 border-t border-line-subtle flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -181,7 +182,7 @@
             <span class="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
               Output Format
             </span>
-            <div class="inline-grid grid-cols-3 gap-1.5 bg-ui-recessed p-1 rounded-lg border border-line-subtle" role="group">
+            <div id="mode-group" class="inline-grid grid-cols-3 gap-1.5 bg-ui-recessed p-1 rounded-lg border border-line-subtle" role="group">
               <button type="button" data-mode="auto" onclick="setMode('auto')" class="mode-btn inline-flex items-center justify-center gap-1.5 py-2 px-3.5 text-xs sm:text-sm font-semibold rounded-md transition-colors bg-ui-surface text-ink-primary border border-line-subtle">
                 <i data-lucide="scan-line" class="w-3.5 h-3.5 text-cobalt shrink-0"></i>
                 <span>Auto-Detect</span>
@@ -211,7 +212,7 @@
       </div>
 
       <!-- Bottom Panel: Queued Pages Carousel -->
-      <div class="bg-ui-surface rounded-xl border border-line-subtle p-5 sm:p-6 min-h-[240px] flex flex-col">
+      <div id="queue-panel" class="bg-ui-surface rounded-xl border border-line-subtle p-5 sm:p-6 min-h-[240px] flex flex-col">
         <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-line-subtle">
           <div class="flex items-center gap-2.5">
             <i data-lucide="layout-grid" class="w-4 h-4 text-cobalt"></i>
@@ -277,9 +278,10 @@
               Some pages could not be extracted
             </h3>
             <p class="text-xs text-warn-text mt-0.5">
-              Dismiss this notice to export the successful pages, or replace a failed page to re-extract it in place.
+              Dismiss this notice to export the successful pages, or replace a failed page. It goes back in page order and your edits are kept.
             </p>
             <ul id="failed-list" class="mt-3 space-y-2"></ul>
+            <input id="replace-input" type="file" accept="image/*" class="hidden" />
           </div>
           <button onclick="dismissFailedBanner()" class="text-xs font-semibold text-warn-text hover:underline shrink-0">
             Dismiss
@@ -380,6 +382,11 @@
     let dragSourceIdx = null;
     let selectedMode = 'auto';
     let currentPayload = null;
+    let isExtracting = false; // the queue is locked while true
+    let addingCount = 0; // image batches still being compressed
+    const removingIds = new Set(); // queued pages still animating out
+    let replacePageIndex = null; // page the replacement picker was opened for
+    let activeReplacement = null; // set while a replacement is running
     let activeSheetIdx = 0;
     let refPageIdx = 0;
     let mobileTab = 'editor';
@@ -565,6 +572,10 @@
     async function handleFiles(fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return;
+      if (isExtracting) {
+        showToast('Wait for extraction to finish before changing the queue.', 'info', 'Queue Locked');
+        return;
+      }
 
       const existingKeys = new Set(queue.map((q) => q.sourceKey).filter(Boolean));
       const uniqueFiles = [];
@@ -602,17 +613,24 @@
       }
 
       const addedIds = new Set();
-      for (const f of slice) {
-        try {
-          const item = await compressImage(f);
-          queue.push(item);
-          addedIds.add(item.id);
-        } catch (err) {
-          showError(err.message);
+      addingCount++;
+      updateExtractButton();
+      try {
+        for (const f of slice) {
+          try {
+            const item = await compressImage(f);
+            if (queue.length >= MAX_BATCH) break;
+            queue.push(item);
+            addedIds.add(item.id);
+          } catch (err) {
+            showError(err.message);
+          }
         }
+      } finally {
+        addingCount--;
+        renderQueue({ newIds: addedIds });
+        saveQueueToDB();
       }
-      renderQueue({ newIds: addedIds });
-      saveQueueToDB();
     }
 
     // Drag & drop + file inputs
@@ -648,6 +666,16 @@
       e.preventDefault();
       setDropzoneActive(false);
       handleFiles(e.dataTransfer.files);
+    });
+    dropzone.addEventListener('click', (e) => {
+      if (!e.target.closest('button')) fileInput.click(); // buttons open their own picker
+    });
+    // A file dropped outside the drop area, or on it while locked, must not
+    // make the browser leave the page and open the image.
+    ['dragover', 'drop'].forEach((type) => {
+      window.addEventListener(type, (e) => {
+        if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+      });
     });
     fileInput.addEventListener('change', (e) => {
       handleFiles(e.target.files);
@@ -689,7 +717,7 @@
       e.preventDefault();
       e.stopPropagation();
       e.currentTarget.classList.remove('border-cobalt', 'ring-2', 'ring-cobalt');
-      if (dragSourceIdx === null || dragSourceIdx === targetIdx) return;
+      if (isExtracting || dragSourceIdx === null || dragSourceIdx === targetIdx) return;
 
       const flipRects = captureQueueRects();
       const [moved] = queue.splice(dragSourceIdx, 1);
@@ -714,12 +742,9 @@
       const carouselControls = document.getElementById('carousel-controls');
       const strip = document.getElementById('thumbnail-strip');
       const countEl = document.getElementById('queue-count');
-      const btn = document.getElementById('extract-btn');
-      const label = document.getElementById('extract-btn-label');
 
       countEl.textContent = queue.length;
-      label.textContent = `Extract & Preview (${queue.length})`;
-      btn.disabled = queue.length === 0;
+      updateExtractButton();
 
       if (queue.length === 0) {
         container.classList.add('hidden');
@@ -828,24 +853,38 @@
     }
 
     async function removeQueueItem(idx) {
+      const item = queue[idx];
+      if (isExtracting || !item || removingIds.has(item.id)) return;
       const card = document.querySelectorAll('#thumbnail-strip .queue-card')[idx];
       const flipRects = captureQueueRects();
-      if (card && !prefersReducedMotion() && window.Motion?.animate) {
-        await window.Motion.animate(
-          card,
-          { opacity: [1, 0], scale: [1, 0.92] },
-          { duration: 0.14, easing: [0.22, 1, 0.36, 1] }
-        ).finished;
+      removingIds.add(item.id);
+      updateExtractButton();
+      try {
+        if (card && !prefersReducedMotion() && window.Motion?.animate) {
+          const fade = window.Motion.animate(
+            card,
+            { opacity: [1, 0], scale: [1, 0.92] },
+            { duration: 0.14, easing: [0.22, 1, 0.36, 1] }
+          ).finished;
+          // An interrupted animation may never report that it finished.
+          await Promise.race([fade, new Promise((done) => setTimeout(done, 400))]);
+        }
+      } finally {
+        removingIds.delete(item.id);
+        // Look the item up again: the queue may have changed during the animation.
+        const at = queue.indexOf(item);
+        if (at !== -1) {
+          queue.splice(at, 1);
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+        renderQueue({ flipRects });
+        saveQueueToDB();
       }
-      const removed = queue.splice(idx, 1)[0];
-      if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
-      renderQueue({ flipRects });
-      saveQueueToDB();
     }
 
     function moveQueueItem(idx, delta) {
       const target = idx + delta;
-      if (target < 0 || target >= queue.length) return;
+      if (isExtracting || target < 0 || target >= queue.length) return;
       const flipRects = captureQueueRects();
       [queue[idx], queue[target]] = [queue[target], queue[idx]];
       renderQueue({ flipRects });
@@ -853,6 +892,7 @@
     }
 
     function clearQueue() {
+      if (isExtracting) return;
       queue.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
       queue = [];
       renderQueue();
@@ -876,40 +916,74 @@
     // -----------------------------------------------------------------------
     // Extraction API Call
     // -----------------------------------------------------------------------
-    async function runExtraction() {
-      if (!queue.length) return;
+    function updateExtractButton() {
       const btn = document.getElementById('extract-btn');
-      const spinner = document.getElementById('extract-spinner');
-      const icon = document.getElementById('extract-icon');
       const label = document.getElementById('extract-btn-label');
+      btn.disabled = !queue.length || isExtracting || addingCount > 0 || removingIds.size > 0;
+      if (isExtracting) label.textContent = 'Extracting...';
+      else if (addingCount > 0) label.textContent = 'Preparing images...';
+      else label.textContent = `Extract & Preview (${queue.length})`;
+    }
 
-      btn.disabled = true;
-      if (spinner) spinner.classList.remove('hidden');
-      if (icon) icon.classList.add('hidden');
-      label.textContent = 'Extracting...';
+    // Nothing that feeds a running extraction can be changed.
+    function setExtracting(active) {
+      isExtracting = active;
+      ['dropzone', 'mode-group', 'queue-panel'].forEach((id) => {
+        const el = document.getElementById(id);
+        el.inert = active;
+        el.classList.toggle('opacity-60', active);
+      });
+      document.getElementById('extract-spinner')?.classList.toggle('hidden', !active);
+      document.getElementById('extract-icon')?.classList.toggle('hidden', active);
+      updateExtractButton();
+    }
+
+    function describeError(detail, fallback) {
+      if (typeof detail === 'string' && detail) return detail;
+      if (Array.isArray(detail) && detail.length) {
+        // FastAPI validation errors: [{ loc: [...], msg: '...' }]
+        const problems = detail.slice(0, 3).map((d) => {
+          const where = (d.loc || []).filter((part) => part !== 'body').join(' > ');
+          return where ? `${d.msg} (at ${where})` : d.msg;
+        });
+        const more = detail.length > 3 ? ` (and ${detail.length - 3} more)` : '';
+        return `${fallback} ${problems.join('; ')}${more}`;
+      }
+      if (detail?.failed_pages?.length) {
+        const reasons = detail.failed_pages
+          .map((p) => `Page ${p.page_index + 1} (${p.filename}): ${p.reason}`)
+          .join(' | ');
+        return `${detail.message || fallback} — ${reasons}`;
+      }
+      return detail?.message || fallback;
+    }
+
+    // Fetch that fails with a message fit to show the user.
+    async function request(url, options, fallback) {
+      let res;
+      try {
+        res = await fetch(url, options);
+      } catch {
+        throw new Error(`${fallback} The server could not be reached.`);
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(describeError(data?.detail, `${fallback} (server error ${res.status})`));
+      }
+      return res;
+    }
+
+    async function runExtraction() {
+      if (!queue.length || isExtracting || addingCount > 0 || removingIds.size > 0) return;
+      setExtracting(true);
 
       try {
         const formData = new FormData();
         queue.forEach((item) => formData.append('files', item.blob, item.name));
         formData.append('mode', selectedMode);
 
-        const res = await fetch('/extract', { method: 'POST', body: formData });
+        const res = await request('/extract', { method: 'POST', body: formData }, 'Extraction failed.');
         const data = await res.json();
-
-        if (!res.ok) {
-          let msg = 'Extraction failed.';
-          if (typeof data.detail === 'string') {
-            msg = data.detail;
-          } else if (data.detail?.failed_pages?.length) {
-            const reasons = data.detail.failed_pages
-              .map((p) => `Page ${p.page_index + 1} (${p.filename}): ${p.reason}`)
-              .join(' | ');
-            msg = `${data.detail.message || 'Extraction failed.'} — ${reasons}`;
-          } else if (data.detail?.message) {
-            msg = data.detail.message;
-          }
-          throw new Error(msg);
-        }
 
         currentPayload = data;
         activeSheetIdx = 0;
@@ -923,10 +997,7 @@
       } catch (err) {
         showError(err.message || 'An unexpected error occurred.');
       } finally {
-        btn.disabled = queue.length === 0;
-        if (spinner) spinner.classList.add('hidden');
-        if (icon) icon.classList.remove('hidden');
-        label.textContent = `Extract & Preview (${queue.length})`;
+        setExtracting(false);
       }
     }
 
@@ -969,16 +1040,18 @@
       banner.classList.remove('hidden');
       list.innerHTML = failed
         .map(
-          (err, i) => `
+          (err) => `
           <li class="flex flex-wrap items-center justify-between gap-2 bg-ui-surface border border-warn-border rounded-lg px-3 py-2 text-xs">
             <div>
               <span class="font-semibold text-warn-text">Page ${err.page_index + 1} (${escapeHtml(err.filename)}):</span>
               <span class="text-ink-primary">${escapeHtml(err.reason)}</span>
             </div>
-            <label class="px-2.5 py-1 rounded bg-warn hover:bg-warn-text text-ui-surface font-medium cursor-pointer transition-colors">
-              Replace &amp; Re-Extract
-              <input type="file" accept="image/*" class="hidden" onchange="replaceFailedPage(${err.page_index}, ${i}, this)" />
-            </label>
+            <button
+              type="button"
+              data-replace-page="${err.page_index}"
+              onclick="chooseReplacement(${err.page_index})"
+              class="px-2.5 py-1 rounded bg-warn hover:bg-warn-text text-ui-surface font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt"
+            >Replace &amp; Re-Extract</button>
           </li>`
         )
         .join('');
@@ -988,52 +1061,78 @@
       document.getElementById('failed-banner').classList.add('hidden');
     }
 
-    async function replaceFailedPage(pageIndex, failedArrIdx, inputEl) {
-      const file = inputEl.files?.[0];
-      if (!file) return;
+    function chooseReplacement(pageIndex) {
+      if (activeReplacement) return;
+      replacePageIndex = pageIndex;
+      document.getElementById('replace-input').click();
+    }
+
+    document.getElementById('replace-input').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (file) replaceFailedPage(replacePageIndex, file);
+    });
+
+    // Edits made while the server builds the new document would be overwritten,
+    // so the editor is locked until it answers. Start Over stays available.
+    function setReplacing(job, pageIndex = null) {
+      activeReplacement = job;
+      ['failed-banner', 'editor-pane', 'filename-input', 'export-btn'].forEach((id) => {
+        const el = document.getElementById(id);
+        el.inert = Boolean(job);
+        el.classList.toggle('opacity-60', Boolean(job));
+      });
+      const button = document.querySelector(`[data-replace-page="${pageIndex}"]`);
+      if (button) button.textContent = 'Re-extracting...';
+    }
+
+    async function replaceFailedPage(pageIndex, file) {
+      if (activeReplacement || !currentPayload) return;
+      const job = {};
+      setReplacing(job, pageIndex);
       try {
         const item = await compressImage(file);
         const formData = new FormData();
-        formData.append('files', item.blob, item.name);
-        formData.append('mode', currentPayload.output_format);
+        formData.append('file', item.blob, item.name);
+        formData.append('page_index', pageIndex);
+        formData.append(
+          'document',
+          new Blob([JSON.stringify(currentPayload)], { type: 'application/json' }),
+          'document.json'
+        );
 
-        const res = await fetch('/extract', { method: 'POST', body: formData });
+        const res = await request(
+          '/replace-page',
+          { method: 'POST', body: formData },
+          `Page ${pageIndex + 1} could not be re-extracted.`
+        );
         const data = await res.json();
-        if (!res.ok) {
-          throw new Error(typeof data.detail === 'string' ? data.detail : data.detail?.message || 'Re-extraction failed.');
-        }
+        if (activeReplacement !== job) return; // the user started over
 
         if (queue[pageIndex]?.previewUrl) URL.revokeObjectURL(queue[pageIndex].previewUrl);
         queue[pageIndex] = item;
+        saveQueueToDB();
 
-        if (currentPayload.output_format === 'excel' && data.sheets?.length) {
-          currentPayload.sheets = currentPayload.sheets || [];
-          const notes = currentPayload.sheets.find((s) => s.sheet_name === 'Page_Notes');
-          data.sheets.forEach((sheet) => {
-            if (sheet.sheet_name !== 'Page_Notes') {
-              currentPayload.sheets.push(sheet);
-              return;
-            }
-            // This request held one page, so restore its number in the batch.
-            sheet.rows.forEach((row) => { row[0] = String(pageIndex + 1); });
-            if (notes) notes.rows.push(...sheet.rows);
-            else currentPayload.sheets.push(sheet);
-          });
-        } else if (currentPayload.output_format === 'word' && data.pages?.length) {
-          currentPayload.pages = currentPayload.pages || [];
-          currentPayload.pages.push(...data.pages);
-        }
-
-        currentPayload.pages_processed += data.pages_processed;
-        currentPayload.failed_pages.splice(failedArrIdx, 1);
+        currentPayload = data;
+        refPageIdx = pageIndex;
+        const landed = (data.sheets || []).findIndex(
+          (s) => s.kind !== 'notes' && s.row_pages.includes(pageIndex + 1)
+        );
+        if (landed !== -1) activeSheetIdx = landed;
 
         document.getElementById('pages-processed-badge').textContent =
           `${currentPayload.pages_processed} page(s) extracted`;
         renderFailedBanner();
         renderReferenceImage();
         renderEditor();
+        showToast(`Page ${pageIndex + 1} added in its place.`, 'success', 'Page Replaced');
       } catch (err) {
-        showError(err.message);
+        if (activeReplacement === job) showError(err.message);
+      } finally {
+        if (activeReplacement === job) {
+          setReplacing(null);
+          renderFailedBanner();
+        }
       }
     }
 
@@ -1207,13 +1306,19 @@
     function updateExcelCell(rIdx, cIdx, val) {
       currentPayload.sheets[activeSheetIdx].rows[rIdx][cIdx] = val;
     }
+    // row_pages records which page each row came from, so a replaced page can be
+    // inserted in the right place.
     function addExcelRow() {
       const sheet = currentPayload.sheets[activeSheetIdx];
+      const pages = sheet.row_pages || (sheet.row_pages = []);
+      pages.push(pages[pages.length - 1] ?? sheet.source_page ?? 0);
       sheet.rows.push(new Array(sheet.headers.length).fill(''));
       renderExcelEditor();
     }
     function deleteExcelRow(rIdx) {
-      currentPayload.sheets[activeSheetIdx].rows.splice(rIdx, 1);
+      const sheet = currentPayload.sheets[activeSheetIdx];
+      sheet.rows.splice(rIdx, 1);
+      sheet.row_pages?.splice(rIdx, 1);
       renderExcelEditor();
     }
     function addExcelColumn() {
@@ -1242,7 +1347,7 @@
           return `
             <div class="word-page-card border border-line-subtle rounded-xl p-4 sm:p-5 bg-ui-focus space-y-3">
               <div class="flex items-center justify-between border-b border-line-subtle pb-2">
-                <span class="text-xs font-semibold text-ink-secondary">Page ${pIdx + 1}</span>
+                <span class="text-xs font-semibold text-ink-secondary">Page ${currentPayload.page_numbers?.[pIdx] ?? pIdx + 1}</span>
                 <button
                   onclick="addWordParagraph(${pIdx})"
                   class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-ui-surface hover:bg-ui-recessed border border-line-subtle text-xs font-medium text-ink-primary transition-colors"
@@ -1423,15 +1528,21 @@
     function updateSplitRow(pIdx, bIdx, field, val) {
       currentPayload.pages[pIdx][bIdx][field] = val;
     }
+    // A cell past the end of a short row must not leave gaps before it.
+    function setCell(cells, idx, val) {
+      while (cells.length < idx) cells.push('');
+      cells[idx] = val;
+    }
     function updateWordTableHeader(pIdx, bIdx, cIdx, val) {
-      currentPayload.pages[pIdx][bIdx].table_headers[cIdx] = val;
+      const b = currentPayload.pages[pIdx][bIdx];
+      setCell(b.table_headers || (b.table_headers = []), cIdx, val);
     }
     function updateWordTableCell(pIdx, bIdx, rIdx, cIdx, val) {
-      currentPayload.pages[pIdx][bIdx].table_rows[rIdx][cIdx] = val;
+      setCell(currentPayload.pages[pIdx][bIdx].table_rows[rIdx], cIdx, val);
     }
     function addWordTableRow(pIdx, bIdx) {
       const b = currentPayload.pages[pIdx][bIdx];
-      const cols = Math.max(b.table_headers?.length || 0, 1);
+      const cols = Math.max(b.table_headers?.length || 0, ...b.table_rows.map((r) => r.length), 1);
       b.table_rows.push(new Array(cols).fill(''));
       renderWordEditor();
     }
@@ -1449,16 +1560,15 @@
       btn.disabled = true;
 
       try {
-        const res = await fetch('/export', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(currentPayload),
-        });
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || 'Export failed.');
-        }
+        const res = await request(
+          '/export',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(currentPayload),
+          },
+          'Export failed.'
+        );
 
         const blob = await res.blob();
         const ext = currentPayload.output_format === 'excel' ? 'xlsx' : 'docx';
@@ -1480,6 +1590,7 @@
     }
 
     function startOver() {
+      setReplacing(null);
       clearQueue();
       currentPayload = null;
       activeSheetIdx = 0;

@@ -6,13 +6,13 @@ A stateless, in-memory web application that converts **1–15 document images** 
 
 ## Features
 
-- **Batch Processing (Up to 15 Images):** Queue, reorder, or remove up to 15 images via drag-and-drop, file picker, or mobile camera capture.
+- **Batch Processing (Up to 15 Images):** Queue, reorder, or remove up to 15 images via drag-and-drop, file picker (mouse or keyboard), or mobile camera capture. The queue is locked while an extraction runs.
 - **Client-Side Image Optimization:** Automatically resizes images exceeding `1600px` on the longest edge and compresses them to `85%` JPEG quality before upload.
 - **Adaptive Layout Detection:**
   - `Auto-Detect`: Automatically chooses Excel or Word based on majority vote across valid pages (defaults to Excel on ties).
   - `Force Excel (.xlsx)`: Extracts tabular data, merges matching-schema pages into `Extracted_Records` (deduplicating repeated headers), joins continuation pages without headings to the previous table, places distinct schemas on separate `Page_<N>` sheets, and collects text outside the tables on `Page_Notes`.
   - `Force Word (.docx)`: Preserves prose paragraphs, alignment, bold formatting, borderless `split_row` layouts, and embedded tables.
-- **Side-by-Side Review & Interactive Editing:** Inspect extracted content alongside the original reference image, edit cells/headers/rows/columns (Excel) or blocks/alignment/tables (Word), and replace or re-extract failed pages in place.
+- **Side-by-Side Review & Interactive Editing:** Inspect extracted content alongside the original reference image, edit cells/headers/rows/columns (Excel) or blocks/alignment/tables (Word), and replace failed pages: each goes back in page order and your edits are kept.
 - **Stateless & In-Memory:** All image validation (`Pillow`), EXIF orientation normalization, OCR, and `.xlsx`/`.docx` generation happen in memory with no database or disk persistence.
 
 ---
@@ -27,6 +27,8 @@ A stateless, in-memory web application that converts **1–15 document images** 
 | Row with more cells than headings | Extra `Column_N` headings are added; no cell is cut off. |
 | Page with no column headings | Joined to the previous table when the column count matches. Check this when a batch mixes unrelated lists. |
 | Text outside a table | `Page_Notes` sheet in Excel, saved as text; paragraphs above the table in Word, including text printed below it. |
+| Replaced page | Its rows, notes or paragraphs are inserted in page order. Later pages without headings move under it when the column count fits. In an unusual mix of tables, check where those rows landed. |
+| Short table row (Word) | Padded with blank cells. |
 | Empty or unreadable page | Listed in `failed_pages` and not counted as processed. Unreadable pages rely on the model's judgement, so still compare results with the photo. |
 
 ---
@@ -90,7 +92,7 @@ Then open `http://127.0.0.1:8000` in your browser.
 ├── main.py                      # FastAPI backend, Gemini OCR, merging, & .xlsx/.docx builders
 ├── requirements.txt             # Python dependencies
 ├── requirements-dev.txt         # Test dependencies
-├── tests/                       # Data-integrity tests (pytest)
+├── tests/                       # Backend tests (pytest)
 ├── .env.example                 # Environment variable template (GEMINI_API_KEY)
 ├── static/
 │   ├── index.html               # Single-file responsive web UI
@@ -111,6 +113,7 @@ Then open `http://127.0.0.1:8000` in your browser.
 | :--- | :--- | :--- |
 | `GET` | `/` | Serves the web UI (`static/index.html`) |
 | `POST` | `/extract` | Accepts `files` (1–15 images, max 10 MB each) and `mode` (`auto`, `excel`, `word`); returns `MergedDocumentPayload` JSON |
+| `POST` | `/replace-page` | Accepts `file` (one image), `page_index` (a failed page, counted from 0) and `document` (the current `MergedDocumentPayload` as a JSON file); returns the updated document. Counts towards the rate limit |
 | `POST` | `/export` | Accepts `MergedDocumentPayload` JSON and streams a generated `.xlsx` or `.docx` file |
 
 ---

@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from dotenv import load_dotenv
 from docx import Document
@@ -24,7 +24,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from PIL import Image, ImageOps, UnidentifiedImageError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 load_dotenv(override=True)
 logger = logging.getLogger("uvicorn.error")
@@ -69,6 +69,10 @@ SLUG_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 # ---------------------------------------------------------------------------
 
 
+# A text cell. A gap left by the editor arrives as null and means a blank cell.
+Cell = Annotated[str, BeforeValidator(lambda value: "" if value is None else value)]
+
+
 class ProseBlock(BaseModel):
     """Represents a single logical block in a prose/letter/mixed document."""
 
@@ -78,8 +82,8 @@ class ProseBlock(BaseModel):
     is_bold: bool = False
     left_text: str = ""
     right_text: str = ""
-    table_headers: list[str] = Field(default_factory=list)
-    table_rows: list[list[str]] = Field(default_factory=list)
+    table_headers: list[Cell] = Field(default_factory=list)
+    table_rows: list[list[Cell]] = Field(default_factory=list)
 
 
 class PageExtractionResult(BaseModel):
@@ -99,8 +103,14 @@ class ExcelSheetPayload(BaseModel):
     """Represents one worksheet in an Excel export."""
 
     sheet_name: str
-    headers: list[str]
-    rows: list[list[str]]
+    headers: list[Cell]
+    rows: list[list[Cell]]
+    # Where the content came from, so a replaced page can be put back in order.
+    kind: Literal["table", "text", "notes"] = "table"
+    headings: list[str] = Field(default_factory=list)  # as printed on the page
+    source_page: int = 0  # page that started the sheet
+    row_pages: list[int] = Field(default_factory=list)  # page of each row
+    continued_pages: list[int] = Field(default_factory=list)  # had no headings
 
 
 class PageError(BaseModel):
@@ -120,6 +130,7 @@ class MergedDocumentPayload(BaseModel):
     failed_pages: list[PageError] = Field(default_factory=list)
     sheets: Optional[list[ExcelSheetPayload]] = None
     pages: Optional[list[list[ProseBlock]]] = None
+    page_numbers: list[int] = Field(default_factory=list)  # page of each entry
 
 
 # ---------------------------------------------------------------------------
@@ -364,13 +375,27 @@ def _drop_repeated_header(
     return rows
 
 
-def _append_rows(
-    sheet: ExcelSheetPayload, headers: list[str], rows: list[list[str]]
+def _row_pages(sheet: ExcelSheetPayload) -> list[int]:
+    """The page of every row, even if the list sent back by the editor is short."""
+    pages = sheet.row_pages[: len(sheet.rows)]
+    filler = pages[-1] if pages else sheet.source_page
+    return pages + [filler] * (len(sheet.rows) - len(pages))
+
+
+def _insert_rows(
+    sheet: ExcelSheetPayload,
+    page_num: int,
+    headers: list[str],
+    rows: list[list[str]],
 ) -> None:
-    """Add rows to a sheet, widening whichever side is narrower."""
-    sheet.headers = sheet.headers + headers[len(sheet.headers):]
-    width = len(sheet.headers)
-    sheet.rows = [_fit_row(row, width) for row in [*sheet.rows, *rows]]
+    """Add a page's rows ahead of any later page's, widening whichever side is narrower."""
+    pages = _row_pages(sheet)
+    at = next((i for i, page in enumerate(pages) if page > page_num), len(pages))
+    sheet.headers, sheet.rows = _fit_table(
+        sheet.headers + headers[len(sheet.headers):],
+        sheet.rows[:at] + rows + sheet.rows[at:],
+    )
+    sheet.row_pages = pages[:at] + [page_num] * len(rows) + pages[at:]
 
 
 def _remove_repeated_table(page: PageExtractionResult) -> PageExtractionResult:
@@ -446,6 +471,7 @@ def _prose_to_sheets(
             sheet_name=f"Page_{page_num}_Text",
             headers=headings,
             rows=text_rows,
+            kind="text",
         )
         results.append((sheet, headings, False))
     return results
@@ -466,78 +492,255 @@ def _continuation_width(
     return None
 
 
+# The latest table in reading order, with its printed headings.
+TableRef = Optional[tuple[ExcelSheetPayload, list[str]]]
+
+
+def _first_sheet(sheets: list[ExcelSheetPayload]) -> Optional[ExcelSheetPayload]:
+    """The sheet that tables with the same headings are gathered into."""
+    return next((s for s in sheets if s.kind != "notes"), None)
+
+
+def _headers_untouched(sheet: ExcelSheetPayload) -> bool:
+    """True unless the headings were changed or added to by hand."""
+    printed = len(sheet.headings)
+    generated = [f"Column_{i + 1}" for i in range(printed, len(sheet.headers))]
+    return sheet.headers == sheet.headings + generated
+
+
+def _place_sheet(
+    sheets: list[ExcelSheetPayload], sheet: ExcelSheetPayload
+) -> ExcelSheetPayload:
+    """Insert a new sheet in page order, ahead of the notes sheet."""
+    if _first_sheet(sheets) is None:
+        sheet.sheet_name = "Extracted_Records"
+    sheet.sheet_name = _sanitize_sheet_name(
+        sheet.sheet_name, {s.sheet_name for s in sheets}
+    )
+    _insert_sheet(sheets, sheet)
+    return sheet
+
+
+def _insert_sheet(sheets: list[ExcelSheetPayload], sheet: ExcelSheetPayload) -> None:
+    at = next(
+        (
+            i
+            for i, other in enumerate(sheets)
+            if other.kind == "notes" or other.source_page > sheet.source_page
+        ),
+        len(sheets),
+    )
+    sheets.insert(at, sheet)
+
+
+def _move_forward(
+    sheets: list[ExcelSheetPayload], sheet: ExcelSheetPayload, page_num: int
+) -> None:
+    """Reorder a sheet that now starts on an earlier page than it did."""
+    if sheet.source_page > page_num:
+        # The page that used to come first may have repeated the headings.
+        pages = _row_pages(sheet)
+        if sheet.headings and sheet.source_page in pages:
+            at = pages.index(sheet.source_page)
+            if not _drop_repeated_header(sheet.headings, [sheet.rows[at]]):
+                del sheet.rows[at], pages[at]
+                sheet.row_pages = pages
+        sheets.remove(sheet)
+        sheet.source_page = page_num
+        _insert_sheet(sheets, sheet)
+
+
+def _add_notes(
+    sheets: list[ExcelSheetPayload], page_num: int, notes: list[str]
+) -> None:
+    rows = [[str(page_num), note.strip()] for note in notes if note.strip()]
+    if not rows:
+        return
+    target = next((s for s in sheets if s.kind == "notes"), None)
+    if target is None:
+        target = ExcelSheetPayload(
+            sheet_name=_sanitize_sheet_name(
+                NOTES_SHEET_NAME, {s.sheet_name for s in sheets}
+            ),
+            kind="notes",
+            headers=list(NOTES_HEADERS),
+            rows=[],
+            source_page=page_num,
+        )
+        sheets.append(target)
+    _insert_rows(target, page_num, [], rows)
+
+
+def _table_before(sheets: list[ExcelSheetPayload], page_num: int) -> TableRef:
+    """The table that was latest in reading order when `page_num` began."""
+    latest: Optional[tuple[int, ExcelSheetPayload]] = None
+    for sheet in sheets:
+        if sheet.kind != "table":
+            continue
+        earlier = [p for p in (sheet.source_page, *_row_pages(sheet)) if p < page_num]
+        if earlier and (latest is None or max(earlier) >= latest[0]):
+            latest = (max(earlier), sheet)
+    return (latest[1], latest[1].headings) if latest else None
+
+
+def _claim_continuations(
+    sheets: list[ExcelSheetPayload],
+    target: ExcelSheetPayload,
+    headings: list[str],
+    page_num: int,
+) -> None:
+    """Move the unheaded pages that directly follow `page_num` under its table.
+
+    This only finds work when a page is replaced: while it was missing, those
+    pages had to go under an earlier table or onto a sheet of their own.
+    """
+    tables = [s for s in sheets if s.kind == "table"]
+    later = {p for s in tables for p in (s.source_page, *_row_pages(s)) if p > page_num}
+    for page in sorted(later):
+        source = next((s for s in tables if page in s.continued_pages), None)
+        if source is None:
+            return  # a page with its own table ends the run
+        if source is target:
+            continue
+        pairs = list(zip(source.rows, _row_pages(source)))
+        moving = [row for row, row_page in pairs if row_page == page]
+        if not moving:
+            continue
+        width = _continuation_width(moving, headings, target)
+        if width is None or not (source.headings or _headers_untouched(source)):
+            return
+        source.rows = [row for row, row_page in pairs if row_page != page]
+        source.row_pages = [row_page for _, row_page in pairs if row_page != page]
+        source.continued_pages.remove(page)
+        moving = [_fit_row(row, width) for row in moving]
+        if headings:
+            moving = _drop_repeated_header(headings, moving)
+        _insert_rows(target, page, [], moving)
+        target.continued_pages.append(page)
+        if not source.rows and not source.headings:
+            sheets.remove(source)
+
+
+def _settle_first_sheet(sheets: list[ExcelSheetPayload]) -> None:
+    """Restore the first sheet's role after a replaced page lands ahead of it."""
+    first = _first_sheet(sheets)
+    if first is None:
+        return
+    others = [s for s in sheets if s is not first and s.kind != "notes"]
+    for other in others:
+        if other.sheet_name == "Extracted_Records":
+            suffix = "_Text" if other.kind == "text" else ""
+            other.sheet_name = _sanitize_sheet_name(
+                f"Page_{other.source_page}{suffix}", {s.sheet_name for s in sheets}
+            )
+    first.sheet_name = "Extracted_Records"
+
+    for other in others:
+        if not (
+            first.headings
+            and other.headings
+            and _headers_match(first.headings, other.headings)
+            and _headers_untouched(other)
+        ):
+            continue
+        _insert_rows(first, other.source_page, other.headers, [])
+        pairs = list(zip(other.rows, _row_pages(other)))
+        for page in sorted({row_page for _, row_page in pairs}):
+            rows = [row for row, row_page in pairs if row_page == page]
+            _insert_rows(first, page, [], _drop_repeated_header(first.headings, rows))
+        first.continued_pages.extend(other.continued_pages)
+        sheets.remove(other)
+
+
+def _add_excel_page(
+    sheets: list[ExcelSheetPayload],
+    raw_page: PageExtractionResult,
+    page_num: int,
+    last_table: TableRef,
+) -> TableRef:
+    """Merge one page into the sheets and return the latest table in reading order.
+
+    Pages normally arrive in order. A replaced page arrives late, and its content
+    goes ahead of the pages that follow it.
+    """
+    # Read whatever the page holds, even if it disagrees with `layout_type`.
+    page = _remove_repeated_table(raw_page)
+    _add_notes(sheets, page_num, page.notes)
+    own_table: TableRef = None
+
+    if _has_table(page):
+        headings = page.headers if _has_text(page.headers) else []
+        width = None
+        if not headings and last_table is not None:
+            width = _continuation_width(page.rows, last_table[1], last_table[0])
+
+        if width is not None:
+            # No headings and the same column count: a continuation page.
+            target, base = last_table
+            rows = [_fit_row(row, width) for row in page.rows]
+            if base:
+                rows = _drop_repeated_header(base, rows)
+            _insert_rows(target, page_num, [], rows)
+            target.continued_pages.append(page_num)
+            own_table = last_table  # still the same table, with its headings
+        else:
+            headers, rows = _fit_table(headings, page.rows)
+            first = _first_sheet(sheets)
+            if first and headings and _headers_match(first.headings, headings):
+                target = first
+                _insert_rows(
+                    target, page_num, headers, _drop_repeated_header(headings, rows)
+                )
+                _move_forward(sheets, target, page_num)
+            else:
+                target = _place_sheet(
+                    sheets,
+                    ExcelSheetPayload(
+                        sheet_name=f"Page_{page_num}",
+                        headers=headers,
+                        rows=rows,
+                        headings=headings,
+                        source_page=page_num,
+                        row_pages=[page_num] * len(rows),
+                        continued_pages=[] if headings else [page_num],
+                    ),
+                )
+            own_table = last_table = (target, headings)
+
+    for sheet, headings, is_table in _prose_to_sheets(
+        _repair_blocks(page.blocks), page_num
+    ):
+        first = _first_sheet(sheets)
+        if first and headings and _headers_match(first.headings, headings):
+            target = first
+            _insert_rows(
+                target,
+                page_num,
+                sheet.headers,
+                _drop_repeated_header(headings, sheet.rows),
+            )
+            _move_forward(sheets, target, page_num)
+        else:
+            sheet.headings = headings
+            sheet.source_page = page_num
+            sheet.row_pages = [page_num] * len(sheet.rows)
+            target = _place_sheet(sheets, sheet)
+        if is_table:
+            own_table = last_table = (target, headings)
+
+    if own_table:
+        _claim_continuations(sheets, *own_table, page_num)
+    _settle_first_sheet(sheets)
+    return last_table
+
+
 def _merge_excel_pages(
     valid_pages: list[tuple[int, PageExtractionResult]],
 ) -> list[ExcelSheetPayload]:
     sheets: list[ExcelSheetPayload] = []
-    primary_headings: list[str] = []  # printed headings of the first sheet
-    # The latest table in reading order, with its printed headings.
-    last_table: Optional[tuple[ExcelSheetPayload, list[str]]] = None
-    note_rows: list[list[str]] = []
-
-    for idx, raw_page in valid_pages:
-        # Read whatever the page holds, even if it disagrees with `layout_type`.
-        page = _remove_repeated_table(raw_page)
-        note_rows.extend(
-            [str(idx + 1), note.strip()] for note in page.notes if note.strip()
-        )
-
-        if _has_table(page):
-            headings = page.headers if _has_text(page.headers) else []
-            width = None
-            if not headings and last_table is not None:
-                width = _continuation_width(page.rows, last_table[1], last_table[0])
-
-            if width is not None:
-                # No headings and the same column count: a continuation page.
-                target, base = last_table
-                rows = [_fit_row(row, width) for row in page.rows]
-                if base:
-                    rows = _drop_repeated_header(base, rows)
-                _append_rows(target, [], rows)
-            else:
-                headers, rows = _fit_table(headings, page.rows)
-                if sheets and headings and _headers_match(primary_headings, headings):
-                    target = sheets[0]
-                    _append_rows(target, headers, _drop_repeated_header(headings, rows))
-                else:
-                    target = ExcelSheetPayload(
-                        sheet_name=f"Page_{idx + 1}" if sheets else "Extracted_Records",
-                        headers=headers,
-                        rows=rows,
-                    )
-                    if not sheets:
-                        primary_headings = headings
-                    sheets.append(target)
-                last_table = (target, headings)
-
-        for sheet, headings, is_table in _prose_to_sheets(
-            _repair_blocks(page.blocks), idx + 1
-        ):
-            if sheets and headings and _headers_match(primary_headings, headings):
-                target = sheets[0]
-                _append_rows(
-                    target,
-                    sheet.headers,
-                    _drop_repeated_header(headings, sheet.rows),
-                )
-            else:
-                if not sheets:
-                    primary_headings = headings
-                    sheet.sheet_name = "Extracted_Records"
-                target = sheet
-                sheets.append(target)
-            if is_table:
-                last_table = (target, headings)
-
-    if note_rows:
-        sheets.append(
-            ExcelSheetPayload(
-                sheet_name=NOTES_SHEET_NAME,
-                headers=list(NOTES_HEADERS),
-                rows=note_rows,
-            )
-        )
+    last_table: TableRef = None
+    for idx, page in valid_pages:
+        last_table = _add_excel_page(sheets, page, idx + 1, last_table)
 
     if not sheets:
         sheets.append(
@@ -547,11 +750,22 @@ def _merge_excel_pages(
                 rows=[],
             )
         )
-
-    used_names: set[str] = set()
-    for sheet in sheets:
-        sheet.sheet_name = _sanitize_sheet_name(sheet.sheet_name, used_names)
     return sheets
+
+
+def _square_table(block: ProseBlock) -> ProseBlock:
+    """Give a table's rows one width, so the editor has a cell for every column."""
+    if block.kind != "table":
+        return block
+    width = max([len(block.table_headers), *(len(row) for row in block.table_rows)])
+    return block.model_copy(
+        update={
+            "table_headers": _fit_row(block.table_headers, width)
+            if block.table_headers
+            else [],
+            "table_rows": [_fit_row(row, width) for row in block.table_rows],
+        }
+    )
 
 
 def _merge_word_pages(
@@ -574,8 +788,33 @@ def _merge_word_pages(
                 )
             )
         blocks.extend(_repair_blocks(page.blocks))
+        blocks = [_square_table(block) for block in blocks]
         pages.append(blocks or [ProseBlock(kind="single", text="")])
     return pages
+
+
+def _insert_replacement(
+    document: MergedDocumentPayload, page_index: int, page: PageExtractionResult
+) -> None:
+    """Put a re-extracted page into the document, keeping edits already made."""
+    page_num = page_index + 1
+    if document.output_format == "excel":
+        document.sheets = list(document.sheets or [])
+        _add_excel_page(
+            document.sheets, page, page_num, _table_before(document.sheets, page_num)
+        )
+        return
+
+    pages = list(document.pages or [])
+    numbers = list(document.page_numbers)
+    if len(numbers) != len(pages):
+        raise HTTPException(
+            status_code=400, detail="The current document has lost its page numbers."
+        )
+    at = next((i for i, n in enumerate(numbers) if n > page_num), len(numbers))
+    pages.insert(at, _merge_word_pages([(page_index, page)])[0])
+    numbers.insert(at, page_num)
+    document.pages, document.page_numbers = pages, numbers
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +1110,26 @@ async def serve_index() -> FileResponse:
     return FileResponse(index_path)
 
 
+def _require_api_key() -> str:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GEMINI_API_KEY environment variable is not configured.",
+        )
+    return api_key
+
+
+async def _read_image_upload(upload: UploadFile, filename: str) -> bytes:
+    raw = await upload.read()
+    if len(raw) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File '{filename}' exceeds the 10 MB per-image limit.",
+        )
+    return raw
+
+
 @app.post("/extract", response_model=MergedDocumentPayload)
 async def extract_documents(
     request: Request,
@@ -879,13 +1138,7 @@ async def extract_documents(
 ) -> MergedDocumentPayload:
     """Validate, OCR, and merge 1-15 uploaded document images."""
     _check_rate_limit(request)
-
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="GEMINI_API_KEY environment variable is not configured.",
-        )
+    api_key = _require_api_key()
 
     if not files or len(files) > MAX_BATCH_SIZE:
         raise HTTPException(
@@ -898,12 +1151,7 @@ async def extract_documents(
 
     for idx, upload in enumerate(files):
         fname = upload.filename or f"page_{idx + 1}.jpg"
-        raw = await upload.read()
-        if len(raw) > MAX_FILE_SIZE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File '{fname}' exceeds the 10 MB per-image limit.",
-            )
+        raw = await _read_image_upload(upload, fname)
         try:
             normalized_bytes = _validate_and_normalize_image(raw)
             prepared_images.append((idx, fname, normalized_bytes))
@@ -991,7 +1239,64 @@ async def extract_documents(
         failed_pages=failed_pages,
         sheets=None,
         pages=pages,
+        page_numbers=[idx + 1 for idx, _ in valid_pages],
     )
+
+
+@app.post("/replace-page", response_model=MergedDocumentPayload)
+async def replace_page(
+    request: Request,
+    file: UploadFile = File(...),
+    page_index: int = Form(...),
+    # Sent as a file because plain form fields are limited to 1 MB.
+    document: UploadFile = File(...),
+) -> MergedDocumentPayload:
+    """Re-extract one failed page and return the document with it in place."""
+    _check_rate_limit(request)
+    api_key = _require_api_key()
+
+    try:
+        current = MergedDocumentPayload.model_validate_json(await document.read())
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422, detail="The current document could not be read."
+        ) from exc
+    if all(err.page_index != page_index for err in current.failed_pages):
+        raise HTTPException(
+            status_code=400, detail="Only a page that failed can be replaced."
+        )
+
+    failed = f"Page {page_index + 1} could not be re-extracted."
+    fname = file.filename or f"page_{page_index + 1}.jpg"
+    raw = await _read_image_upload(file, fname)
+    try:
+        image = _validate_and_normalize_image(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"{failed} {exc}") from exc
+
+    try:
+        page = await _extract_single_page(
+            genai.Client(api_key=api_key),
+            asyncio.Semaphore(1),
+            page_index,
+            fname,
+            image,
+            current.output_format,
+        )
+    except Exception as exc:
+        logger.error("Page %d (%s) extraction failed: %r", page_index + 1, fname, exc)
+        raise HTTPException(
+            status_code=422, detail=f"{failed} {_format_gemini_error(exc)}"
+        ) from exc
+    if problem := _page_problem(page):
+        raise HTTPException(status_code=422, detail=f"{failed} {problem}")
+
+    _insert_replacement(current, page_index, page)
+    current.failed_pages = [
+        err for err in current.failed_pages if err.page_index != page_index
+    ]
+    current.pages_processed += 1
+    return current
 
 
 @app.post("/export")
