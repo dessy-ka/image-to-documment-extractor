@@ -1008,7 +1008,17 @@
 
         if (currentPayload.output_format === 'excel' && data.sheets?.length) {
           currentPayload.sheets = currentPayload.sheets || [];
-          currentPayload.sheets.push(...data.sheets);
+          const notes = currentPayload.sheets.find((s) => s.sheet_name === 'Page_Notes');
+          data.sheets.forEach((sheet) => {
+            if (sheet.sheet_name !== 'Page_Notes') {
+              currentPayload.sheets.push(sheet);
+              return;
+            }
+            // This request held one page, so restore its number in the batch.
+            sheet.rows.forEach((row) => { row[0] = String(pageIndex + 1); });
+            if (notes) notes.rows.push(...sheet.rows);
+            else currentPayload.sheets.push(sheet);
+          });
         } else if (currentPayload.output_format === 'word' && data.pages?.length) {
           currentPayload.pages = currentPayload.pages || [];
           currentPayload.pages.push(...data.pages);

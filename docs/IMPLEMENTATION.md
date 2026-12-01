@@ -54,6 +54,8 @@ flowchart LR
   - `suggested_filename`: `str`
   - `headers`, `rows` (populated for `"tabular"`)
   - `blocks`: `list[ProseBlock]` (populated for `"prose"`)
+  - `notes`: `list[str]`, text outside the table on a tabular page
+  - `is_readable`, `unreadable_reason`: set when the page cannot be read reliably
 - **`ExcelSheetPayload`**: `sheet_name`, `headers`, `rows`.
 - **`PageError`**: `page_index`, `filename`, `reason`.
 - **`MergedDocumentPayload`**: Shared contract returned by `POST /extract` and accepted by `POST /export`.
@@ -81,13 +83,17 @@ flowchart LR
 | `_validate_and_normalize_image(raw_bytes)` | Runs `Image.verify()`, re-opens image, applies `ImageOps.exif_transpose()`, flattens alpha onto white, and exports JPEG bytes (`quality=90`). |
 | `_build_extraction_prompt(mode)` | Builds mode-specific OCR instructions (`auto`, `excel`, `word`). |
 | `_extract_single_page(...)` | Calls `client.aio.models.generate_content` under `asyncio.Semaphore(5)` and parses `PageExtractionResult`. |
-| `_normalize_row(row, width)` | Pads or truncates row cells to match header column count. |
+| `_page_problem(page)` | Returns the reason a page produced nothing usable (unreadable or empty), so it is listed in `failed_pages`. |
+| `_fit_table(headers, rows)` | Gives headings and rows one width, adding `Column_N` headings rather than cutting off cells. |
+| `_remove_repeated_table(page)` | Drops one copy when the model returns the same table both at top level and as a block. |
+| `_repair_blocks(blocks)` | Relabels a block whose only text is in another kind's fields, so it is not lost. |
 | `_headers_match(h1, h2)` | Case-insensitive stripped comparison of two header lists. |
 | `_prose_to_sheets(blocks, page_num)` | Converts prose/embedded-table blocks into `ExcelSheetPayload` items when a mixed batch resolves to Excel. |
-| `_merge_excel_pages(valid_pages)` | Merges matching-schema pages into `Extracted_Records` (deduplicating repeated header rows) and places distinct schemas on `Page_<N>` sheets. |
-| `_merge_word_pages(valid_pages)` | Groups each page's `ProseBlock` list (converting any tabular page into a `table` block). |
+| `_merge_excel_pages(valid_pages)` | Merges matching-schema pages into `Extracted_Records` (deduplicating repeated header rows), joins pages without headings to the previous table of the same width, places distinct schemas on `Page_<N>` sheets and puts notes on `Page_Notes`. |
+| `_merge_word_pages(valid_pages)` | Groups each page's content: notes as paragraphs, any top-level table as a `table` block, then its `ProseBlock` list. |
 | `_sanitize_sheet_name(name, existing)` | Strips `: \ / ? * [ ]`, caps at 31 chars, and deduplicates worksheet names. |
-| `_parse_numeric_cell(raw)` | Strips `GHS`, `₵`, `$`, `€`, `£`, commas, and accounting parentheses; returns `(int/float, format)` while preserving leading-zero identifiers (e.g., `"00412"`) as `str`. |
+| `_write_cell(ws, row, column, value)` | Writes a cell, forcing strings to text so they never become formulas or error values. |
+| `_parse_numeric_cell(raw)` | Converts only clear numbers (comma-grouped thousands, point decimals, one optional `GHS`, `GH₵`, `GH¢`, `₵`, `$`, `€` or `£` mark, minus or accounting brackets) to `(int/float, format)`. Leading-zero codes, long identifiers, more than 15 significant digits and anything ambiguous stay `str`. |
 | `build_excel(payload)` | Generates styled `.xlsx` with `#1F4E78` navy headers, bold white text, numeric formatting, and auto-fitted column widths (max `45`). |
 | `_strip_table_borders(table)` | Removes all `w:tblBorders` XML borders for borderless `split_row` tables. |
 | `_set_cell_padding(cell, ...)` | Sets `w:tcMar` cell padding in `dxa`. |

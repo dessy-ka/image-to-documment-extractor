@@ -48,9 +48,18 @@ app.mount(
 
 _rate_limit_store: dict[str, list[float]] = defaultdict(list)
 
-CURRENCY_PREFIX_RE = re.compile(
-    r"^(?:GHS|₵|\$|€|£)\s*", flags=re.IGNORECASE
+CURRENCY = r"(?:GH₵|GH¢|GHS|₵|\$|€|£)"
+CURRENCY_PREFIX_RE = re.compile(rf"^{CURRENCY}\s*", flags=re.IGNORECASE)
+CURRENCY_SUFFIX_RE = re.compile(rf"\s*{CURRENCY}$", flags=re.IGNORECASE)
+# Digits, optionally grouped in threes by commas, with "." as the decimal mark.
+PLAIN_NUMBER_RE = re.compile(
+    r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
 )
+MAX_SIGNIFICANT_DIGITS = 15  # Excel cannot hold more without rounding
+MAX_BARE_INTEGER_DIGITS = 11  # longer ones are almost always identifiers
+MAX_DECIMAL_PLACES = 30
+NOTES_SHEET_NAME = "Page_Notes"
+NOTES_HEADERS = ["Page", "Text"]
 INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]")
 SLUG_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -77,10 +86,13 @@ class PageExtractionResult(BaseModel):
     """Structured per-page output schema returned by Gemini Vision OCR."""
 
     layout_type: Literal["tabular", "prose"]
+    is_readable: bool = True
+    unreadable_reason: str = ""
     suggested_filename: str = "extracted_document"
     headers: list[str] = Field(default_factory=list)
     rows: list[list[str]] = Field(default_factory=list)
     blocks: list[ProseBlock] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 class ExcelSheetPayload(BaseModel):
@@ -186,14 +198,25 @@ def _build_extraction_prompt(mode: Literal["auto", "excel", "word"]) -> str:
         "You are an expert document OCR and layout-extraction engine. "
         "Transcribe ALL visible text accurately—including handwriting, faded ink, "
         "and low-light or slightly skewed photos—without inventing or skipping content. "
+        "Copy every number exactly as written, keeping its separators, brackets, signs and "
+        "currency marks. "
+        "If the image is too blurry, dark or cut off to read reliably, set `is_readable` to false, "
+        "give a short `unreadable_reason` and leave the content fields empty; never guess. "
+        "If only some words are illegible, transcribe the rest and write [illegible] in their place. "
         "Provide a short, clean snake_case `suggested_filename` (no extension) describing the document.\n\n"
+    )
+    table_rules = (
+        "`headers` holds the column headings printed on the page and `rows` holds the records, "
+        "every row with the same number of cells and \"\" for a blank cell. "
+        "If the page has no column headings (for example a continuation page), leave `headers` "
+        "empty; do not invent headings. "
+        "Put all text outside the table (titles, names, addresses, dates, reference numbers, "
+        "remarks, signatures) in `notes`, one item per line of text, top to bottom."
     )
     if mode == "excel":
         return base + (
             "MODE: EXCEL (TABULAR). Set `layout_type` to \"tabular\". "
-            "Extract all records/data into `headers` (list of column names) and `rows` "
-            "(list of rows, each row having the exact same number of cells as `headers`). "
-            "Leave `blocks` empty."
+            f"{table_rules} Leave `blocks` empty."
         )
     if mode == "word":
         return base + (
@@ -205,19 +228,19 @@ def _build_extraction_prompt(mode: Literal["auto", "excel", "word"]) -> str:
             "- Use kind=\"split_row\" when a single horizontal line has distinct text on the far left "
             "and far right (e.g., reference number on left, date on right), populating `left_text` and `right_text`.\n"
             "- Use kind=\"table\" for any embedded table, populating `table_headers` and `table_rows`.\n"
-            "Leave top-level `headers` and `rows` empty."
+            "Leave top-level `headers`, `rows` and `notes` empty."
         )
     return base + (
         "MODE: AUTO-DETECT.\n"
         "- If the image is primarily a table, ledger, receipt, invoice line-item sheet, inventory list, "
-        "or attendance log, set `layout_type` to \"tabular\" and populate `headers` and `rows` "
-        "(every row matching `headers` length). Leave `blocks` empty.\n"
+        "or attendance log, set `layout_type` to \"tabular\". "
+        f"{table_rules} Leave `blocks` empty.\n"
         "- If the image is a letter, memo, notice, report, or prose document (even if it contains an embedded table), "
         "set `layout_type` to \"prose\" and populate `blocks`:\n"
         "  * kind=\"single\": `text`, `alignment` (\"left\" | \"center\" | \"right\"), `is_bold`.\n"
         "  * kind=\"split_row\": `left_text`, `right_text` when one horizontal line has distinct left and right text.\n"
         "  * kind=\"table\": `table_headers`, `table_rows` for embedded tables.\n"
-        "  Leave top-level `headers` and `rows` empty."
+        "  Leave top-level `headers`, `rows` and `notes` empty."
     )
 
 
@@ -270,41 +293,147 @@ async def _extract_single_page(
 # ---------------------------------------------------------------------------
 
 
-def _normalize_row(row: list[str], width: int) -> list[str]:
-    if width <= 0:
-        return [str(c) for c in row]
-    padded = [str(c) for c in row[:width]]
-    while len(padded) < width:
-        padded.append("")
-    return padded
+def _has_text(cells: list[str]) -> bool:
+    return any(cell.strip() for cell in cells)
+
+
+def _has_table(page: PageExtractionResult) -> bool:
+    return _has_text(page.headers) or any(_has_text(row) for row in page.rows)
+
+
+def _page_problem(page: PageExtractionResult) -> Optional[str]:
+    """Say why a page produced nothing usable, or return None if it did."""
+    if not page.is_readable:
+        reason = page.unreadable_reason.strip().rstrip(".")[:200]
+        if reason:
+            return f"The page could not be read: {reason}."
+        return "The page could not be read."
+
+    found = _has_table(page) or _has_text(page.notes)
+    for block in page.blocks:
+        found = (
+            found
+            or _has_text([block.text, block.left_text, block.right_text, *block.table_headers])
+            or any(_has_text(row) for row in block.table_rows)
+        )
+    return None if found else "No text was found on this page."
+
+
+def _used_width(row: list[str]) -> int:
+    """Length of a row, ignoring blank cells at its end."""
+    width = len(row)
+    while width and not row[width - 1].strip():
+        width -= 1
+    return width
+
+
+def _fit_row(row: list[str], width: int) -> list[str]:
+    """Pad or trim a row to `width`. Callers choose a width that keeps all text."""
+    return (list(row) + [""] * width)[:width]
+
+
+def _fit_table(
+    headers: list[str], rows: list[list[str]]
+) -> tuple[list[str], list[list[str]]]:
+    """Give headings and rows one width without discarding any cell text.
+
+    A row with text beyond the last heading adds `Column_N` headings.
+    """
+    if headers:
+        width = max([len(headers), *(_used_width(row) for row in rows)])
+    else:
+        width = max([1, *(len(row) for row in rows)])
+    names = list(headers) + [f"Column_{i + 1}" for i in range(len(headers), width)]
+    return names, [_fit_row(row, width) for row in rows]
 
 
 def _headers_match(h1: list[str], h2: list[str]) -> bool:
     return [c.strip().lower() for c in h1] == [c.strip().lower() for c in h2]
 
 
+def _drop_repeated_header(
+    headings: list[str], rows: list[list[str]]
+) -> list[list[str]]:
+    """Remove a first row that only repeats the column headings."""
+    if (
+        rows
+        and _used_width(rows[0]) <= len(headings)
+        and _headers_match(headings, _fit_row(rows[0], len(headings)))
+    ):
+        return rows[1:]
+    return rows
+
+
+def _append_rows(
+    sheet: ExcelSheetPayload, headers: list[str], rows: list[list[str]]
+) -> None:
+    """Add rows to a sheet, widening whichever side is narrower."""
+    sheet.headers = sheet.headers + headers[len(sheet.headers):]
+    width = len(sheet.headers)
+    sheet.rows = [_fit_row(row, width) for row in [*sheet.rows, *rows]]
+
+
+def _remove_repeated_table(page: PageExtractionResult) -> PageExtractionResult:
+    """Drop one copy when a page returns the same table in both places."""
+    if not _has_table(page):
+        return page
+    for i, block in enumerate(page.blocks):
+        if (
+            block.kind == "table"
+            and block.table_headers == page.headers
+            and block.table_rows == page.rows
+        ):
+            if page.layout_type == "tabular":
+                return page.model_copy(
+                    update={"blocks": page.blocks[:i] + page.blocks[i + 1:]}
+                )
+            return page.model_copy(update={"headers": [], "rows": []})
+    return page
+
+
+def _repair_blocks(blocks: list[ProseBlock]) -> list[ProseBlock]:
+    """Relabel blocks whose only text sits in the fields of another kind."""
+    repaired: list[ProseBlock] = []
+    for block in blocks:
+        filled = {
+            "single": _has_text([block.text]),
+            "split_row": _has_text([block.left_text, block.right_text]),
+            "table": _has_text(block.table_headers)
+            or any(_has_text(row) for row in block.table_rows),
+        }
+        if filled[block.kind] or not any(filled.values()):
+            repaired.append(block)
+        else:
+            repaired.extend(
+                block.model_copy(update={"kind": kind})
+                for kind, has_content in filled.items()
+                if has_content
+            )
+    return repaired
+
+
 def _prose_to_sheets(
     blocks: list[ProseBlock], page_num: int
-) -> list[ExcelSheetPayload]:
-    """Convert a prose page into one or more Excel sheets without losing content."""
-    sheets: list[ExcelSheetPayload] = []
+) -> list[tuple[ExcelSheetPayload, list[str], bool]]:
+    """Convert a prose page into one or more Excel sheets without losing content.
+
+    Each result is (sheet, headings, is_table). `headings` are the ones used to
+    match other tables, and are empty for a table printed without any.
+    """
+    results: list[tuple[ExcelSheetPayload, list[str], bool]] = []
     text_rows: list[list[str]] = []
 
     for block in blocks:
         if block.kind == "table" and (block.table_headers or block.table_rows):
-            headers = block.table_headers or [
-                f"Col_{i + 1}"
-                for i in range(max((len(r) for r in block.table_rows), default=1))
-            ]
-            rows = [_normalize_row(r, len(headers)) for r in block.table_rows]
-            suffix = f"_{len(sheets) + 1}" if sheets else ""
-            sheets.append(
-                ExcelSheetPayload(
-                    sheet_name=f"Page_{page_num}{suffix}",
-                    headers=headers,
-                    rows=rows,
-                )
+            headings = block.table_headers if _has_text(block.table_headers) else []
+            headers, rows = _fit_table(headings, block.table_rows)
+            suffix = f"_{len(results) + 1}" if results else ""
+            sheet = ExcelSheetPayload(
+                sheet_name=f"Page_{page_num}{suffix}",
+                headers=headers,
+                rows=rows,
             )
+            results.append((sheet, headings, True))
         elif block.kind == "split_row":
             if block.left_text or block.right_text:
                 text_rows.append([block.left_text, block.right_text])
@@ -312,68 +441,103 @@ def _prose_to_sheets(
             text_rows.append([block.text.strip(), ""])
 
     if text_rows:
-        sheets.append(
-            ExcelSheetPayload(
-                sheet_name=f"Page_{page_num}_Text",
-                headers=["Content", "Secondary"],
-                rows=text_rows,
-            )
+        headings = ["Content", "Secondary"]
+        sheet = ExcelSheetPayload(
+            sheet_name=f"Page_{page_num}_Text",
+            headers=headings,
+            rows=text_rows,
         )
-    return sheets
+        results.append((sheet, headings, False))
+    return results
+
+
+def _continuation_width(
+    rows: list[list[str]], headings: list[str], sheet: ExcelSheetPayload
+) -> Optional[int]:
+    """Column count under which unheaded rows continue a table, if any.
+
+    Blank cells at the end of a row may or may not count as columns.
+    """
+    used = max(_used_width(row) for row in rows)
+    given = max(len(row) for row in rows)
+    for width in (len(headings), len(sheet.headers)):
+        if width and used <= width <= given:
+            return width
+    return None
 
 
 def _merge_excel_pages(
     valid_pages: list[tuple[int, PageExtractionResult]],
 ) -> list[ExcelSheetPayload]:
     sheets: list[ExcelSheetPayload] = []
-    primary_headers: Optional[list[str]] = None
+    primary_headings: list[str] = []  # printed headings of the first sheet
+    # The latest table in reading order, with its printed headings.
+    last_table: Optional[tuple[ExcelSheetPayload, list[str]]] = None
+    note_rows: list[list[str]] = []
 
-    for idx, page in valid_pages:
-        if page.layout_type == "tabular" and (page.headers or page.rows):
-            headers = page.headers or [
-                f"Column_{i + 1}"
-                for i in range(max((len(r) for r in page.rows), default=1))
-            ]
-            width = len(headers)
-            rows = [_normalize_row(r, width) for r in page.rows]
+    for idx, raw_page in valid_pages:
+        # Read whatever the page holds, even if it disagrees with `layout_type`.
+        page = _remove_repeated_table(raw_page)
+        note_rows.extend(
+            [str(idx + 1), note.strip()] for note in page.notes if note.strip()
+        )
 
-            if primary_headers is None:
-                primary_headers = headers
-                sheets.append(
-                    ExcelSheetPayload(
-                        sheet_name="Extracted_Records",
-                        headers=headers,
-                        rows=rows,
-                    )
-                )
-            elif _headers_match(primary_headers, headers):
-                if rows and _headers_match(primary_headers, rows[0]):
-                    rows = rows[1:]
-                sheets[0].rows.extend(rows)
+        if _has_table(page):
+            headings = page.headers if _has_text(page.headers) else []
+            width = None
+            if not headings and last_table is not None:
+                width = _continuation_width(page.rows, last_table[1], last_table[0])
+
+            if width is not None:
+                # No headings and the same column count: a continuation page.
+                target, base = last_table
+                rows = [_fit_row(row, width) for row in page.rows]
+                if base:
+                    rows = _drop_repeated_header(base, rows)
+                _append_rows(target, [], rows)
             else:
-                sheets.append(
-                    ExcelSheetPayload(
-                        sheet_name=f"Page_{idx + 1}",
+                headers, rows = _fit_table(headings, page.rows)
+                if sheets and headings and _headers_match(primary_headings, headings):
+                    target = sheets[0]
+                    _append_rows(target, headers, _drop_repeated_header(headings, rows))
+                else:
+                    target = ExcelSheetPayload(
+                        sheet_name=f"Page_{idx + 1}" if sheets else "Extracted_Records",
                         headers=headers,
                         rows=rows,
                     )
+                    if not sheets:
+                        primary_headings = headings
+                    sheets.append(target)
+                last_table = (target, headings)
+
+        for sheet, headings, is_table in _prose_to_sheets(
+            _repair_blocks(page.blocks), idx + 1
+        ):
+            if sheets and headings and _headers_match(primary_headings, headings):
+                target = sheets[0]
+                _append_rows(
+                    target,
+                    sheet.headers,
+                    _drop_repeated_header(headings, sheet.rows),
                 )
-        else:
-            converted = _prose_to_sheets(page.blocks, idx + 1)
-            for sheet in converted:
-                if (
-                    primary_headers is not None
-                    and _headers_match(primary_headers, sheet.headers)
-                ):
-                    rows = sheet.rows
-                    if rows and _headers_match(primary_headers, rows[0]):
-                        rows = rows[1:]
-                    sheets[0].rows.extend(rows)
-                else:
-                    if primary_headers is None:
-                        primary_headers = sheet.headers
-                        sheet.sheet_name = "Extracted_Records"
-                    sheets.append(sheet)
+            else:
+                if not sheets:
+                    primary_headings = headings
+                    sheet.sheet_name = "Extracted_Records"
+                target = sheet
+                sheets.append(target)
+            if is_table:
+                last_table = (target, headings)
+
+    if note_rows:
+        sheets.append(
+            ExcelSheetPayload(
+                sheet_name=NOTES_SHEET_NAME,
+                headers=list(NOTES_HEADERS),
+                rows=note_rows,
+            )
+        )
 
     if not sheets:
         sheets.append(
@@ -383,6 +547,10 @@ def _merge_excel_pages(
                 rows=[],
             )
         )
+
+    used_names: set[str] = set()
+    for sheet in sheets:
+        sheet.sheet_name = _sanitize_sheet_name(sheet.sheet_name, used_names)
     return sheets
 
 
@@ -390,21 +558,23 @@ def _merge_word_pages(
     valid_pages: list[tuple[int, PageExtractionResult]],
 ) -> list[list[ProseBlock]]:
     pages: list[list[ProseBlock]] = []
-    for _, page in valid_pages:
-        if page.layout_type == "prose" and page.blocks:
-            pages.append(page.blocks)
-        elif page.headers or page.rows:
-            pages.append(
-                [
-                    ProseBlock(
-                        kind="table",
-                        table_headers=page.headers,
-                        table_rows=page.rows,
-                    )
-                ]
+    for _, raw_page in valid_pages:
+        page = _remove_repeated_table(raw_page)
+        blocks = [
+            ProseBlock(kind="single", text=note.strip())
+            for note in page.notes
+            if note.strip()
+        ]
+        if _has_table(page):
+            blocks.append(
+                ProseBlock(
+                    kind="table",
+                    table_headers=page.headers,
+                    table_rows=page.rows,
+                )
             )
-        else:
-            pages.append([ProseBlock(kind="single", text="")])
+        blocks.extend(_repair_blocks(page.blocks))
+        pages.append(blocks or [ProseBlock(kind="single", text="")])
     return pages
 
 
@@ -427,55 +597,75 @@ def _sanitize_sheet_name(name: str, existing: set[str]) -> str:
 
 
 def _parse_numeric_cell(raw: str) -> tuple[Any, Optional[str]]:
-    """Parse numeric/currency strings into int/float while preserving leading-zero IDs."""
+    """Convert a cell to a number only when its meaning is clear.
+
+    Returns (value, number_format). Anything doubtful comes back unchanged as
+    text, because converting it could alter what the page said.
+    """
     text = raw.strip()
     if not text:
         return "", None
+    unchanged = (raw, None)
 
-    has_currency = bool(CURRENCY_PREFIX_RE.match(text))
-    cleaned = CURRENCY_PREFIX_RE.sub("", text).strip()
+    body, currency_marks = text, 0
 
-    is_negative = False
-    if cleaned.startswith("(") and cleaned.endswith(")"):
-        is_negative = True
-        cleaned = cleaned[1:-1].strip()
-    elif cleaned.startswith("-"):
-        is_negative = True
-        cleaned = cleaned[1:].strip()
+    def strip_currency() -> None:
+        nonlocal body, currency_marks
+        for pattern in (CURRENCY_PREFIX_RE, CURRENCY_SUFFIX_RE):
+            body, found = pattern.subn("", body)
+            currency_marks += found
+        body = body.strip()
 
-    # Re-check currency inside parentheses e.g. ($1,200.00)
-    if CURRENCY_PREFIX_RE.match(cleaned):
-        has_currency = True
-        cleaned = CURRENCY_PREFIX_RE.sub("", cleaned).strip()
+    strip_currency()
+    bracketed = body.startswith("(") and body.endswith(")")
+    negative = bracketed or body.startswith("-")
+    if bracketed:
+        body = body[1:-1].strip()
+    elif negative:
+        body = body[1:].strip()
+    strip_currency()  # the mark may sit inside the sign or brackets
 
-    cleaned = cleaned.replace(",", "").replace(" ", "")
-    if not cleaned:
-        return raw, None
+    if currency_marks > 1 or not PLAIN_NUMBER_RE.fullmatch(body):
+        return unchanged
 
-    # Preserve leading-zero identifiers (e.g. "00412", "0244123456") as text
+    integer_part, point, decimals = body.partition(".")
+    digits = integer_part.replace(",", "")
+    grouped = "," in integer_part
+
+    if len(digits) > 1 and digits.startswith("0"):
+        return unchanged  # an ID or phone number such as 00412
     if (
-        not has_currency
-        and not is_negative
-        and "." not in cleaned
-        and cleaned.isdigit()
-        and len(cleaned) > 1
-        and cleaned.startswith("0")
+        len((digits + decimals).lstrip("0")) > MAX_SIGNIFICANT_DIGITS
+        or len(decimals) > MAX_DECIMAL_PLACES
     ):
-        return raw, None
+        return unchanged
 
-    if re.fullmatch(r"\d+", cleaned):
-        val = int(cleaned)
-        if is_negative:
-            val = -val
-        return (float(val), "#,##0.00") if has_currency else (val, "#,##0")
+    bare_integer = not (point or grouped or currency_marks)
+    if bare_integer and len(digits) > MAX_BARE_INTEGER_DIGITS:
+        return unchanged
+    if bare_integer and bracketed and (len(digits) < 3 or 1900 <= int(digits) <= 2099):
+        return unchanged  # more likely a list marker or a year than a negative
 
-    if re.fullmatch(r"\d*\.\d+", cleaned):
-        val_f = float(cleaned)
-        if is_negative:
-            val_f = -val_f
-        return val_f, "#,##0.00"
+    number = digits + point + decimals
+    value: Any = float(number) if point or currency_marks else int(number)
+    if negative:
+        value = -value
 
-    return raw, None
+    if point or currency_marks:
+        return value, "#,##0." + "0" * max(2, len(decimals))
+    return value, "#,##0" if grouped else None
+
+
+def _write_cell(ws: Any, row: int, column: int, value: Any) -> Any:
+    """Write a value, keeping text as text.
+
+    openpyxl would otherwise treat text starting "=" as a formula, and text such
+    as "#N/A" as an error value.
+    """
+    cell = ws.cell(row=row, column=column, value=value)
+    if isinstance(value, str):
+        cell.data_type = "s"
+    return cell
 
 
 def build_excel(payload: MergedDocumentPayload) -> io.BytesIO:
@@ -502,21 +692,24 @@ def build_excel(payload: MergedDocumentPayload) -> io.BytesIO:
         col_widths: dict[int, int] = {}
 
         if headers:
-            ws.append(headers)
             for col_idx, h_val in enumerate(headers, start=1):
-                cell = ws.cell(row=1, column=col_idx)
+                cell = _write_cell(ws, 1, col_idx, h_val)
                 cell.fill = header_fill
                 cell.font = header_font
                 cell.alignment = header_align
                 col_widths[col_idx] = max(col_widths.get(col_idx, 10), len(str(h_val)))
             ws.row_dimensions[1].height = 24
 
+        is_notes = headers == NOTES_HEADERS and title.startswith(NOTES_SHEET_NAME)
         start_row = 2 if headers else 1
         for r_offset, row_vals in enumerate(sheet_data.rows):
             row_idx = start_row + r_offset
             for col_idx, raw_val in enumerate(row_vals, start=1):
-                parsed_val, num_fmt = _parse_numeric_cell(str(raw_val))
-                cell = ws.cell(row=row_idx, column=col_idx, value=parsed_val)
+                if is_notes and col_idx == 2:
+                    parsed_val, num_fmt = str(raw_val), None  # free text
+                else:
+                    parsed_val, num_fmt = _parse_numeric_cell(str(raw_val))
+                cell = _write_cell(ws, row_idx, col_idx, parsed_val)
                 cell.font = cell_font
                 cell.alignment = cell_align
                 if num_fmt:
@@ -748,6 +941,10 @@ async def extract_documents(
                     reason=_format_gemini_error(res),
                 )
             )
+        elif problem := _page_problem(res):
+            failed_pages.append(
+                PageError(page_index=idx, filename=fname, reason=problem)
+            )
         else:
             valid_pages.append((idx, res))
 
@@ -757,7 +954,7 @@ async def extract_documents(
         raise HTTPException(
             status_code=422,
             detail={
-                "message": "Vision extraction failed for every page in the batch.",
+                "message": "No page in the batch could be extracted.",
                 "failed_pages": [err.model_dump() for err in failed_pages],
             },
         )

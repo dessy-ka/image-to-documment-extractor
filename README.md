@@ -10,10 +10,24 @@ A stateless, in-memory web application that converts **1–15 document images** 
 - **Client-Side Image Optimization:** Automatically resizes images exceeding `1600px` on the longest edge and compresses them to `85%` JPEG quality before upload.
 - **Adaptive Layout Detection:**
   - `Auto-Detect`: Automatically chooses Excel or Word based on majority vote across valid pages (defaults to Excel on ties).
-  - `Force Excel (.xlsx)`: Extracts tabular data, merges matching-schema pages into `Extracted_Records` (deduplicating repeated headers), and places distinct schemas on separate `Page_<N>` sheets.
+  - `Force Excel (.xlsx)`: Extracts tabular data, merges matching-schema pages into `Extracted_Records` (deduplicating repeated headers), joins continuation pages without headings to the previous table, places distinct schemas on separate `Page_<N>` sheets, and collects text outside the tables on `Page_Notes`.
   - `Force Word (.docx)`: Preserves prose paragraphs, alignment, bold formatting, borderless `split_row` layouts, and embedded tables.
 - **Side-by-Side Review & Interactive Editing:** Inspect extracted content alongside the original reference image, edit cells/headers/rows/columns (Excel) or blocks/alignment/tables (Word), and replace or re-extract failed pages in place.
 - **Stateless & In-Memory:** All image validation (`Pillow`), EXIF orientation normalization, OCR, and `.xlsx`/`.docx` generation happen in memory with no database or disk persistence.
+
+---
+
+## How Extracted Data Is Handled
+
+| Case | What happens |
+| :--- | :--- |
+| Clear numbers (`1,250.00`, `GHS 50`, `(1,200.00)`) | Saved as numbers. `GHS`, `GH₵`, `GH¢`, `₵`, `$`, `€` and `£` are removed, so name the currency in the column heading. |
+| Doubtful values (`12,50`, `1.250,00`, `12 15`, `00412`, `(2026)`, integers over 11 digits with no commas or currency) | Kept as text, exactly as written. A comma is read as a thousands separator and a point as the decimal mark, so `1.250` is saved as 1.25. |
+| Text starting with `=` | Saved as text, never as a formula. |
+| Row with more cells than headings | Extra `Column_N` headings are added; no cell is cut off. |
+| Page with no column headings | Joined to the previous table when the column count matches. Check this when a batch mixes unrelated lists. |
+| Text outside a table | `Page_Notes` sheet in Excel, saved as text; paragraphs above the table in Word, including text printed below it. |
+| Empty or unreadable page | Listed in `failed_pages` and not counted as processed. Unreadable pages rely on the model's judgement, so still compare results with the photo. |
 
 ---
 
@@ -75,6 +89,8 @@ Then open `http://127.0.0.1:8000` in your browser.
 ```text
 ├── main.py                      # FastAPI backend, Gemini OCR, merging, & .xlsx/.docx builders
 ├── requirements.txt             # Python dependencies
+├── requirements-dev.txt         # Test dependencies
+├── tests/                       # Data-integrity tests (pytest)
 ├── .env.example                 # Environment variable template (GEMINI_API_KEY)
 ├── static/
 │   ├── index.html               # Single-file responsive web UI
@@ -96,6 +112,17 @@ Then open `http://127.0.0.1:8000` in your browser.
 | `GET` | `/` | Serves the web UI (`static/index.html`) |
 | `POST` | `/extract` | Accepts `files` (1–15 images, max 10 MB each) and `mode` (`auto`, `excel`, `word`); returns `MergedDocumentPayload` JSON |
 | `POST` | `/export` | Accepts `MergedDocumentPayload` JSON and streams a generated `.xlsx` or `.docx` file |
+
+---
+
+## Running Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests need no Gemini key or network access.
 
 ---
 
