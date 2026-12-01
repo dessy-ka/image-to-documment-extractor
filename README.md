@@ -1,6 +1,6 @@
 # Adaptive Batch Image-to-Document Extractor
 
-A stateless, in-memory web application that converts **1–15 document images** into editable, styled **Excel (`.xlsx`)** workbooks or **Word (`.docx`)** documents using **Google Gemini Vision** OCR and **FastAPI**.
+A stateless web application that converts **1–15 document images** into editable, styled **Excel (`.xlsx`)** workbooks or **Word (`.docx`)** documents using **Google Gemini Vision** OCR and **FastAPI**.
 
 ---
 
@@ -13,7 +13,7 @@ A stateless, in-memory web application that converts **1–15 document images** 
   - `Force Excel (.xlsx)`: Extracts tabular data, merges matching-schema pages into `Extracted_Records` (deduplicating repeated headers), joins continuation pages without headings to the previous table, places distinct schemas on separate `Page_<N>` sheets, and collects text outside the tables on `Page_Notes`.
   - `Force Word (.docx)`: Preserves prose paragraphs, alignment, bold formatting, borderless `split_row` layouts, and embedded tables.
 - **Side-by-Side Review & Interactive Editing:** Inspect extracted content alongside the original reference image, edit cells/headers/rows/columns (Excel) or blocks/alignment/tables (Word), and replace failed pages: each goes back in page order and your edits are kept.
-- **Stateless & In-Memory:** All image validation (`Pillow`), EXIF orientation normalization, OCR, and `.xlsx`/`.docx` generation happen in memory with no database or disk persistence.
+- **Stateless & In-Memory:** All image validation (`Pillow`), EXIF orientation normalization, OCR, and `.xlsx`/`.docx` generation happen in memory. Uploads are held in memory, and nothing is stored in the browser or on the server. One exception: while building an Excel file, `openpyxl` writes each sheet's XML to a short-lived temporary file that it deletes straight away.
 
 ---
 
@@ -33,6 +33,13 @@ A stateless, in-memory web application that converts **1–15 document images** 
 | Empty or unreadable page | Listed in `failed_pages` and not counted as processed. Unreadable pages rely on the model's judgement, so still compare results with the photo. |
 
 ---
+
+## Hosting Notes
+
+- A `GEMINI_API_KEY` set in the shell takes priority over `.env`.
+- The rate limit (15 extractions per minute) counts by connection address, and is checked before the upload is read. Behind a reverse proxy that you run, set `TRUST_FORWARDED_FOR=1` so the address the proxy reports is used instead. Do not set it otherwise, because anyone can send that header.
+- A request body over about 150 MB is refused up front.
+- There is still no login, and `/export` has no size limit. Add authentication and limits before hosting it for other people.
 
 ## Tech Stack
 

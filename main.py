@@ -16,21 +16,24 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from starlette.formparsers import MultiPartParser
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
-load_dotenv(override=True)
+load_dotenv()  # a key already set in the shell wins over .env
 logger = logging.getLogger("uvicorn.error")
 
 MAX_BATCH_SIZE = 15
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per image
+# Starlette writes uploads over 1 MB to a temporary file; keep a whole image in memory.
+MultiPartParser.spool_max_size = MAX_FILE_SIZE_BYTES + 1024 * 1024
 RATE_LIMIT_REQUESTS = 15
 RATE_LIMIT_WINDOW_SECONDS = 60
 GEMINI_CONCURRENCY = 5
@@ -139,9 +142,12 @@ class MergedDocumentPayload(BaseModel):
 
 
 def _get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """The connection's address. X-Forwarded-For is anyone's to set, so it is only
+    believed when TRUST_FORWARDED_FOR=1 because a proxy you run sets it."""
+    if os.environ.get("TRUST_FORWARDED_FOR") == "1":
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[-1].strip()  # the address the proxy saw
     return request.client.host if request.client else "unknown"
 
 
@@ -149,6 +155,8 @@ def _check_rate_limit(request: Request) -> None:
     ip = _get_client_ip(request)
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    for key in [k for k, v in _rate_limit_store.items() if not v or v[-1] <= cutoff]:
+        del _rate_limit_store[key]  # forget clients that have gone quiet
     recent = [ts for ts in _rate_limit_store[ip] if ts > cutoff]
     if len(recent) >= RATE_LIMIT_REQUESTS:
         _rate_limit_store[ip] = recent
@@ -1175,6 +1183,28 @@ async def _read_image_upload(upload: UploadFile, filename: str) -> bytes:
     return raw
 
 
+# Largest request body accepted: a full batch plus the form's own overhead.
+MAX_BODY_BYTES = MAX_BATCH_SIZE * MAX_FILE_SIZE_BYTES + 1024 * 1024
+UPLOAD_PATHS = {"/extract", "/replace-page"}
+
+
+@app.middleware("http")
+async def limit_uploads(request: Request, call_next):
+    """Refuse a request before its body is read, not after."""
+    if request.method == "POST" and request.url.path in UPLOAD_PATHS:
+        try:
+            _check_rate_limit(request)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "The upload is too large (limit 150 MB per request)."},
+            )
+    return await call_next(request)
+
+
 @app.post("/extract", response_model=MergedDocumentPayload)
 async def extract_documents(
     request: Request,
@@ -1182,7 +1212,6 @@ async def extract_documents(
     mode: Literal["auto", "excel", "word"] = Form("auto"),
 ) -> MergedDocumentPayload:
     """Validate, OCR, and merge 1-15 uploaded document images."""
-    _check_rate_limit(request)
     api_key = _require_api_key()
 
     if not files or len(files) > MAX_BATCH_SIZE:
@@ -1297,7 +1326,6 @@ async def replace_page(
     document: UploadFile = File(...),
 ) -> MergedDocumentPayload:
     """Re-extract one failed page and return the document with it in place."""
-    _check_rate_limit(request)
     api_key = _require_api_key()
 
     try:

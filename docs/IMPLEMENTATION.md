@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 
-The **Adaptive Batch Image-to-Document Extractor** is a stateless, in-memory web application that converts 1–15 document photographs into editable, styled **Excel (`.xlsx`)** workbooks or **Word (`.docx`)** documents.
+The **Adaptive Batch Image-to-Document Extractor** is a stateless web application that converts 1–15 document photographs into editable, styled **Excel (`.xlsx`)** workbooks or **Word (`.docx`)** documents.
 
 ### Architecture
 ```mermaid
@@ -83,8 +83,8 @@ flowchart LR
 ### Backend Functions Reference
 | Function | Role |
 | :--- | :--- |
-| `_get_client_ip(request)` | Resolves client IP from `X-Forwarded-For` or `request.client.host`. |
-| `_check_rate_limit(request)` | Sliding-window in-memory per-IP rate limiter (`HTTP 429`). |
+| `_get_client_ip(request)` | Returns the connection address; uses the last `X-Forwarded-For` entry only when `TRUST_FORWARDED_FOR=1`. |
+| `_check_rate_limit(request)` | Sliding-window in-memory per-IP rate limiter (`HTTP 429`); forgets idle clients. Called by the `limit_uploads` middleware before the body is read, which also rejects bodies over `MAX_BODY_BYTES` (`413`). |
 | `_sanitize_filename(name, fallback)` | Produces a safe filename slug (max 80 chars). |
 | `_validate_and_normalize_image(raw_bytes)` | Runs `Image.verify()`, re-opens image, applies `ImageOps.exif_transpose()`, flattens alpha onto white, and exports JPEG bytes (`quality=90`). |
 | `_build_extraction_prompt(mode)` | Builds mode-specific OCR instructions (`auto`, `excel`, `word`). |

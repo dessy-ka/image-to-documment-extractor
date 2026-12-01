@@ -430,76 +430,14 @@
     }
 
     // -----------------------------------------------------------------------
-    // IndexedDB Queue Persistence (Survives Page Refresh)
+    // Document images are never stored in the browser. Earlier versions kept the
+    // queue in IndexedDB; delete anything they left behind.
     // -----------------------------------------------------------------------
-    const DB_NAME = 'image_doc_extractor_db';
-    const DB_VERSION = 1;
-    const QUEUE_STORE = 'queue_items';
-
-    function openQueueDB() {
-      return new Promise((resolve, reject) => {
-        if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = (e) => {
-          const db = e.target.result;
-          if (!db.objectStoreNames.contains(QUEUE_STORE)) {
-            db.createObjectStore(QUEUE_STORE, { keyPath: 'order' });
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-
-    async function saveQueueToDB() {
+    function purgeStoredImages() {
       try {
-        const db = await openQueueDB();
-        const tx = db.transaction(QUEUE_STORE, 'readwrite');
-        const store = tx.objectStore(QUEUE_STORE);
-        store.clear();
-        queue.forEach((item, index) => {
-          store.put({
-            order: index,
-            id: item.id,
-            sourceKey: item.sourceKey || '',
-            name: item.name,
-            blob: item.blob,
-          });
-        });
-        await new Promise((resolve, reject) => {
-          tx.oncomplete = resolve;
-          tx.onerror = () => reject(tx.error);
-        });
-        db.close();
+        indexedDB?.deleteDatabase('image_doc_extractor_db');
       } catch (err) {
-        console.warn('Queue persistence skipped:', err);
-      }
-    }
-
-    async function loadQueueFromDB() {
-      try {
-        const db = await openQueueDB();
-        const tx = db.transaction(QUEUE_STORE, 'readonly');
-        const store = tx.objectStore(QUEUE_STORE);
-        const items = await new Promise((resolve, reject) => {
-          const req = store.getAll();
-          req.onsuccess = () => resolve(req.result || []);
-          req.onerror = () => reject(req.error);
-        });
-        db.close();
-        items.sort((a, b) => a.order - b.order);
-        queue = items.map((item) => ({
-          id: item.id,
-          sourceKey: item.sourceKey || '',
-          name: item.name,
-          blob: item.blob,
-          previewUrl: URL.createObjectURL(item.blob),
-        }));
-        if (queue.length > 0) {
-          renderQueue({ newIds: new Set(queue.map((q) => q.id)) });
-        }
-      } catch (err) {
-        console.warn('Could not restore queue:', err);
+        console.warn('Could not clear old stored images:', err);
       }
     }
 
@@ -519,7 +457,7 @@
       initCameraButtonVisibility();
       renderIcons();
       animateStageEnter(document.getElementById('stage-1'));
-      loadQueueFromDB();
+      purgeStoredImages();
     });
 
     // -----------------------------------------------------------------------
@@ -629,7 +567,6 @@
       } finally {
         addingCount--;
         renderQueue({ newIds: addedIds });
-        saveQueueToDB();
       }
     }
 
@@ -724,7 +661,6 @@
       queue.splice(targetIdx, 0, moved);
       dragSourceIdx = null;
       renderQueue({ flipRects });
-      saveQueueToDB();
     }
 
     function onQueueDragEnd(e) {
@@ -878,7 +814,6 @@
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
         renderQueue({ flipRects });
-        saveQueueToDB();
       }
     }
 
@@ -888,7 +823,6 @@
       const flipRects = captureQueueRects();
       [queue[idx], queue[target]] = [queue[target], queue[idx]];
       renderQueue({ flipRects });
-      saveQueueToDB();
     }
 
     function clearQueue() {
@@ -896,7 +830,6 @@
       queue.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
       queue = [];
       renderQueue();
-      saveQueueToDB();
     }
 
     function setMode(mode) {
@@ -1111,7 +1044,6 @@
 
         if (queue[pageIndex]?.previewUrl) URL.revokeObjectURL(queue[pageIndex].previewUrl);
         queue[pageIndex] = item;
-        saveQueueToDB();
 
         currentPayload = data;
         refPageIdx = pageIndex;
