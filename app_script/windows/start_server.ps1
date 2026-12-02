@@ -22,6 +22,9 @@ if (-not (Test-Path $envFile) -and (Test-Path $envExample)) {
 }
 
 Write-Host "Starting Adaptive Batch Image-to-Document Extractor at http://127.0.0.1:8000 ..." -ForegroundColor Green
+# Rebuild static/tailwind.css if a page file changed (skipped quietly when offline).
+& $venvPython tools/build_css.py --if-stale
+
 # Open the browser once the server answers, not before.
 Start-Job -ScriptBlock {
     for ($i = 0; $i -lt 60; $i++) {

@@ -20,9 +20,9 @@ flowchart LR
 ### Repository Layout
 - `main.py` — FastAPI application: routes, upload size middleware and the API-key check.
 - `extractor/` — the backend logic: `config.py` (limits, model, timeouts), `schemas.py` (data shapes), `limits.py` (rate limit), `text.py` (name and text cleaning), `images.py` (image checks), `extraction.py` (Gemini call and retries), `merging.py` (page merging and page replacement), `exporters.py` (`.xlsx`/`.docx` builders).
-- `static/index.html` — Page markup. Styles are in `static/app.css` and the Tailwind theme in `static/tailwind-config.js`.
+- `static/index.html` — Page markup. Styles are in `static/app.css` and the Tailwind theme in `tailwind.config.js`.
 - `static/app-*.js` — Vanilla JS frontend, plain `<script>` files loaded in order (`state`, `queue`, `extract`, `preview`, `excel-editor`, `word-editor`, `export`, `utils`). They share one global scope, so no bundler is needed.
-- `static/tailwind.js` — Local Tailwind browser runtime (zero internet, zero compile step).
+- `static/tailwind.css` — Built Tailwind styles (about 20 KB), committed. Made from `static/input.css` and `tailwind.config.js` by `tools/build_css.py`, which downloads the Tailwind v3.4.17 standalone program once into `.tools/` (checksum checked). The start scripts rebuild when a page file changed; CI runs `python tools/build_css.py --check`.
 - `requirements.txt` — Python package dependencies.
 - `.env.example` — Environment template (`GEMINI_API_KEY`).
 - `app_script/windows/` — `install_requirements.ps1`, `install_requirements.bat`, `start_server.ps1`, `start_server.bat` (Windows virtual-environment bootstrap, dependency install, and `uvicorn` launcher).
@@ -71,7 +71,7 @@ Function names below are unchanged; each now lives in the `extractor/` module na
   - `page_numbers`: `list[int]`, the page of each entry in `pages`
 
 ### API Endpoints
-- **`GET /` (`serve_index`)**: Serves `static/index.html` via `FileResponse` (with `/static` mounted for `static/tailwind.js`).
+- **`GET /` (`serve_index`)**: Serves `static/index.html` via `FileResponse` (with `/static` mounted for the styles and scripts).
 - **`POST /extract` (`extract_documents`)**:
   - Accepts `files: list[UploadFile]` and `mode: Literal["auto", "excel", "word"] = "auto"`.
   - Enforces rate limiting (`429`), `GEMINI_API_KEY` presence (`500`), batch size (`400`) and total request size (`413`). A file over 10 MB, an image over 40 megapixels or a damaged image fails only its own page.
@@ -119,7 +119,7 @@ Function names below are unchanged; each now lives in the `extractor/` module na
 
 ## 3. Frontend Specifications (`static/index.html`)
 
-Built with **Tailwind CSS** (local `static/tailwind.js`) and state-driven Vanilla JavaScript (`currentPayload` as the single source of truth):
+Built with **Tailwind CSS** (built into `static/tailwind.css`) and state-driven Vanilla JavaScript (`currentPayload` as the single source of truth):
 
 ### Client-Side Constants
 - `MAX_BATCH = 15`, `MAX_EDGE = 1600`, `JPEG_QUALITY = 0.85`.

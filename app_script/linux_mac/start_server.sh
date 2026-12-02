@@ -28,6 +28,9 @@ if [ ! -f "$PROJECT_ROOT/.env" ] && [ -f "$PROJECT_ROOT/.env.example" ]; then
   echo "Created .env from .env.example. Remember to set GEMINI_API_KEY in .env!"
 fi
 
+# Rebuild static/tailwind.css if a page file changed (skipped quietly when offline).
+"$VENV_PYTHON" tools/build_css.py --if-stale || true
+
 echo "Starting Adaptive Batch Image-to-Document Extractor at http://127.0.0.1:8000 ..."
 # Open the browser once the server answers, not before.
 (

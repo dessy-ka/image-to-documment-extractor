@@ -44,7 +44,7 @@ A stateless web application that converts **1–15 document images** into editab
 ## Tech Stack
 
 - **Backend:** Python 3.11+, FastAPI, Uvicorn, Pydantic, Pillow, `google-genai`, `openpyxl`, `python-docx`, `python-dotenv`
-- **Frontend:** Single-file HTML5, Vanilla JavaScript, and local Tailwind CSS (`static/index.html`, `static/tailwind.js`)
+- **Frontend:** Single-file HTML5, Vanilla JavaScript, and Tailwind CSS built ahead of time into `static/tailwind.css`
 - **AI / OCR:** Google Gemini (`gemini-3.8-flash` by default, overridable via `GEMINI_MODEL`)
 
 ---
@@ -107,6 +107,8 @@ Then open `http://127.0.0.1:8000` in your browser.
 │   ├── extraction.py            # Gemini call, retries, error messages
 │   ├── merging.py               # Joining pages; putting a replaced page back
 │   └── exporters.py             # .xlsx and .docx builders
+├── tailwind.config.js           # Tailwind theme (colours, fonts) and which files to scan
+├── tools/build_css.py           # Builds static/tailwind.css
 ├── requirements.txt             # Python dependencies
 ├── requirements-dev.txt         # Test dependencies
 ├── tests/                       # Backend tests (pytest)
@@ -114,9 +116,9 @@ Then open `http://127.0.0.1:8000` in your browser.
 ├── static/
 │   ├── index.html               # Page markup
 │   ├── app.css                  # Fonts and custom styles
-│   ├── tailwind-config.js       # Tailwind theme (colours, fonts)
+│   ├── input.css                # Tailwind build input
+│   ├── tailwind.css             # Built styles (committed; do not edit by hand)
 │   ├── app-*.js                 # UI code by job: state, queue, extract, preview, editors, export, utils
-│   └── tailwind.js              # Local Tailwind CSS browser runtime
 ├── app_script/
 │   ├── windows/                 # Windows install & startup scripts (.ps1, .bat)
 │   └── linux_mac/               # Linux/macOS install & startup scripts (.sh)
@@ -124,6 +126,16 @@ Then open `http://127.0.0.1:8000` in your browser.
     ├── SETUP.md                 # Detailed setup & troubleshooting guide
     └── IMPLEMENTATION.md        # Technical specification & architecture
 ```
+
+---
+
+## Changing the Page's Styling
+
+The page uses Tailwind classes, built into `static/tailwind.css` ahead of time, so the app needs no build tool to run. If you add or change classes in `static/index.html` or `static/app-*.js`, or edit `tailwind.config.js`:
+
+- The start scripts rebuild the styles for you at launch (quietly skipped when offline). The first rebuild downloads the Tailwind program once into `.tools/` and checks its checksum.
+- Or run it yourself: `python tools/build_css.py`.
+- Commit the updated `static/tailwind.css`. CI fails if it is out of date.
 
 ---
 
