@@ -128,6 +128,8 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 ## Running Tests
 
+Dependencies are pinned in `requirements.txt` to the versions the app was tested with. To upgrade one, change it there and run the tests. The start scripts reinstall automatically when that file changes, and tests also run on GitHub for every push (`.github/workflows/tests.yml`).
+
 ```bash
 pip install -r requirements-dev.txt
 pytest

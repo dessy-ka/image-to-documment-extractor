@@ -9,7 +9,7 @@ The **Adaptive Batch Image-to-Document Extractor** is a stateless web applicatio
 flowchart LR
     UI["Browser UI (static/index.html)<br/>Tailwind CSS + Canvas <=1600px JPEG"] -->|"POST /extract (multipart/form-data)"| API["FastAPI Backend (main.py)"]
     API -->|"Pillow verify + EXIF transpose<br/>(io.BytesIO)"| Pool["asyncio.gather + Semaphore(5)"]
-    Pool -->|"Structured Vision OCR"| Gemini["gemini-2.5-flash<br/>(PageExtractionResult JSON)"]
+    Pool -->|"Structured Vision OCR"| Gemini["gemini-3.8-flash<br/>(PageExtractionResult JSON)"]
     Gemini -->|"Per-page results / PageError"| API
     API -->|"MergedDocumentPayload JSON"| UI
     UI -->|"User edits in state"| UI
@@ -39,7 +39,7 @@ flowchart LR
 | `MAX_FILE_SIZE_BYTES` | `10 * 1024 * 1024` (10 MB) | Maximum raw size per uploaded image |
 | `RATE_LIMIT_REQUESTS` | `15` | Max `/extract` and `/replace-page` requests per IP per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window duration in seconds |
-| `GEMINI_CONCURRENCY` | `5` | Max concurrent `gemini-2.5-flash` calls |
+| `GEMINI_CONCURRENCY` | `5` | Max concurrent Gemini calls |
 | `GEMINI_MODEL` | `"gemini-3.8-flash"` (overridable via `GEMINI_MODEL` env var) | Vision OCR model |
 | `Image.MAX_IMAGE_PIXELS` | `40_000_000` | Pillow decompression-bomb guard |
 

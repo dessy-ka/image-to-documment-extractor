@@ -4,8 +4,14 @@ Set-Location $ProjectRoot
 
 $venvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 
-if (-not (Test-Path $venvPython)) {
+# Install when there is no environment, an earlier install failed, or requirements.txt changed.
+$reqFile = Join-Path $ProjectRoot "requirements.txt"
+$stamp = Join-Path $ProjectRoot ".venv\.requirements-installed"
+$upToDate = (Test-Path $venvPython) -and (Test-Path $stamp) -and `
+    ((Get-Content $stamp -Raw) -eq (Get-FileHash $reqFile -Algorithm SHA256).Hash)
+if (-not $upToDate) {
     & (Join-Path $PSScriptRoot "install_requirements.ps1")
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 }
 
 $envFile = Join-Path $ProjectRoot ".env"
@@ -16,5 +22,14 @@ if (-not (Test-Path $envFile) -and (Test-Path $envExample)) {
 }
 
 Write-Host "Starting Adaptive Batch Image-to-Document Extractor at http://127.0.0.1:8000 ..." -ForegroundColor Green
-Start-Process "http://127.0.0.1:8000"
+# Open the browser once the server answers, not before.
+Start-Job -ScriptBlock {
+    for ($i = 0; $i -lt 60; $i++) {
+        try {
+            Invoke-WebRequest "http://127.0.0.1:8000/" -UseBasicParsing -TimeoutSec 1 | Out-Null
+            Start-Process "http://127.0.0.1:8000"
+            break
+        } catch { Start-Sleep -Milliseconds 500 }
+    }
+} | Out-Null
 & $venvPython -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
