@@ -17,7 +17,12 @@ if (-not (Test-Path $venvPython)) {
 
 Write-Host "Upgrading pip and installing dependencies from requirements.txt..." -ForegroundColor Cyan
 & $venvPython -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { Write-Error "Upgrading pip failed."; exit 1 }
 & $venvPython -m pip install -r $reqFile
+if ($LASTEXITCODE -ne 0) { Write-Error "Installing requirements failed. Fix the error above and run this script again."; exit 1 }
+
+# Record which requirements were installed, so start_server.ps1 can tell when they change.
+(Get-FileHash $reqFile -Algorithm SHA256).Hash | Set-Content (Join-Path $ProjectRoot ".venv\.requirements-installed") -NoNewline
 
 $envFile = Join-Path $ProjectRoot ".env"
 $envExample = Join-Path $ProjectRoot ".env.example"

@@ -1,9 +1,11 @@
-fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
-python-multipart>=0.0.12
-google-genai>=1.0.0
-pillow>=11.0.0
-pydantic>=2.9.0
-openpyxl>=3.1.5
-python-docx>=1.1.2
-python-dotenv>=1.0.1
+# Versions this app was tested with (Python 3.11). Raise them on purpose, then run the tests.
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+python-multipart==0.0.34
+google-genai==3.6.1
+pillow==13.0.0
+pydantic==2.14.4
+openpyxl==3.1.5
+python-docx==1.2.0
+python-dotenv==1.2.4

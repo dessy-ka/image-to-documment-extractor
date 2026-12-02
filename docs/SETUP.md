@@ -63,6 +63,6 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 ## 4. Troubleshooting
 - **HTTP 500 (`GEMINI_API_KEY environment variable is not configured`):** Ensure `.env` exists in the project root and contains a valid `GEMINI_API_KEY`.
-- **HTTP 413 (File too large):** Each uploaded image must be 10 MB or smaller (the browser UI automatically downscales images to 1600px max edge at 85% JPEG quality before upload).
+- **File too large:** Each uploaded image must be 10 MB or smaller (the browser UI automatically downscales images to 1600px max edge at 85% JPEG quality before upload).
 - **HTTP 429 (Rate limit exceeded):** The server limits extraction requests to 15 requests per 60 seconds per IP. Wait a minute and retry.
 - **PowerShell execution policy error:** Run `app_script\windows\start_server.bat` instead, or run `powershell -ExecutionPolicy Bypass -File .\app_script\windows\start_server.ps1`.

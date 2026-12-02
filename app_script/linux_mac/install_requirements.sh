@@ -22,6 +22,12 @@ echo "Upgrading pip and installing dependencies from requirements.txt..."
 "$VENV_PYTHON" -m pip install --upgrade pip
 "$VENV_PYTHON" -m pip install -r "$REQ_FILE"
 
+# Record which requirements were installed, so start_server.sh can tell when they change.
+"$VENV_PYTHON" - "$REQ_FILE" "$PROJECT_ROOT/.venv/.requirements-installed" <<'PY'
+import hashlib, pathlib, sys
+pathlib.Path(sys.argv[2]).write_text(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
+PY
+
 if [ ! -f "$PROJECT_ROOT/.env" ] && [ -f "$PROJECT_ROOT/.env.example" ]; then
   cp "$PROJECT_ROOT/.env.example" "$PROJECT_ROOT/.env"
   echo "Created .env from .env.example. Remember to set GEMINI_API_KEY in .env!"
