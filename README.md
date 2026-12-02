@@ -143,3 +143,7 @@ The tests need no Gemini key or network access.
 
 - [Setup & Troubleshooting Guide](docs/SETUP.md)
 - [Implementation & Technical Specification](docs/IMPLEMENTATION.md)
+
+## Licence
+
+MIT. See `LICENSE`.
