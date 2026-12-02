@@ -112,7 +112,10 @@ Then open `http://127.0.0.1:8000` in your browser.
 ├── tests/                       # Backend tests (pytest)
 ├── .env.example                 # Environment variable template (GEMINI_API_KEY)
 ├── static/
-│   ├── index.html               # Single-file responsive web UI
+│   ├── index.html               # Page markup
+│   ├── app.css                  # Fonts and custom styles
+│   ├── tailwind-config.js       # Tailwind theme (colours, fonts)
+│   ├── app-*.js                 # UI code by job: state, queue, extract, preview, editors, export, utils
 │   └── tailwind.js              # Local Tailwind CSS browser runtime
 ├── app_script/
 │   ├── windows/                 # Windows install & startup scripts (.ps1, .bat)

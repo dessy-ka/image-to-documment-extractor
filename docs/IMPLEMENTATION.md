@@ -20,7 +20,8 @@ flowchart LR
 ### Repository Layout
 - `main.py` — FastAPI application: routes, upload size middleware and the API-key check.
 - `extractor/` — the backend logic: `config.py` (limits, model, timeouts), `schemas.py` (data shapes), `limits.py` (rate limit), `text.py` (name and text cleaning), `images.py` (image checks), `extraction.py` (Gemini call and retries), `merging.py` (page merging and page replacement), `exporters.py` (`.xlsx`/`.docx` builders).
-- `static/index.html` — Single-file responsive HTML5/Tailwind CSS/Vanilla JS frontend.
+- `static/index.html` — Page markup. Styles are in `static/app.css` and the Tailwind theme in `static/tailwind-config.js`.
+- `static/app-*.js` — Vanilla JS frontend, plain `<script>` files loaded in order (`state`, `queue`, `extract`, `preview`, `excel-editor`, `word-editor`, `export`, `utils`). They share one global scope, so no bundler is needed.
 - `static/tailwind.js` — Local Tailwind browser runtime (zero internet, zero compile step).
 - `requirements.txt` — Python package dependencies.
 - `.env.example` — Environment template (`GEMINI_API_KEY`).
