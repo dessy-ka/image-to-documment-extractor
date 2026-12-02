@@ -12,7 +12,8 @@ from openpyxl import load_workbook
 from PIL import Image
 
 import main
-from main import MergedDocumentPayload, PageExtractionResult, ProseBlock
+from extractor import exporters, extraction, limits, merging
+from extractor.schemas import MergedDocumentPayload, PageExtractionResult, ProseBlock
 
 
 def table_page(headers, rows, **extra):
@@ -24,7 +25,7 @@ def prose_page(blocks, **extra):
 
 
 def merge(*pages):
-    return main._merge_excel_pages(list(enumerate(pages)))
+    return merging._merge_excel_pages(list(enumerate(pages)))
 
 
 def as_dict(sheets):
@@ -71,7 +72,7 @@ def all_text(sheets):
     ],
 )
 def test_clear_numbers_are_converted(raw, value, number_format):
-    parsed, fmt = main._parse_numeric_cell(raw)
+    parsed, fmt = exporters._parse_numeric_cell(raw)
     assert (parsed, fmt) == (value, number_format)
     assert isinstance(parsed, (int, float))
 
@@ -112,7 +113,7 @@ def test_clear_numbers_are_converted(raw, value, number_format):
     ],
 )
 def test_doubtful_values_stay_as_written(raw):
-    assert main._parse_numeric_cell(raw) == (raw, None)
+    assert exporters._parse_numeric_cell(raw) == (raw, None)
 
 
 # -- no cell is cut off ------------------------------------------------------
@@ -224,7 +225,7 @@ def test_word_output_keeps_notes_tables_and_blocks():
         rows=[["r"]],
         blocks=[ProseBlock(kind="single", text="after")],
     )
-    [blocks] = main._merge_word_pages([(0, page)])
+    [blocks] = merging._merge_word_pages([(0, page)])
     assert [(b.kind, b.text) for b in blocks] == [("single", "Title"), ("table", ""), ("single", "after")]
     assert blocks[1].table_rows == [["r"]]
 
@@ -265,7 +266,7 @@ def test_scanned_text_never_becomes_a_formula_or_error_value():
 def post(monkeypatch):
     """POST /extract with Gemini replaced by the given page results."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    main._rate_limit_store.clear()
+    limits._rate_limit_store.clear()
 
     def run(*results, mode="auto"):
         async def fake(client, semaphore, page_index, filename, image_bytes, chosen_mode):
@@ -319,12 +320,12 @@ def test_batch_with_nothing_usable_is_an_error(post):
     ],
 )
 def test_pages_with_any_text_are_accepted(page):
-    assert main._page_problem(page) is None
+    assert merging._page_problem(page) is None
 
 
 @pytest.mark.parametrize("mode", ["auto", "excel", "word"])
 def test_prompt_asks_the_model_to_flag_unreadable_pages(mode):
-    prompt = main._build_extraction_prompt(mode)
+    prompt = extraction._build_extraction_prompt(mode)
     assert "is_readable" in prompt and "notes" in prompt
 
 
@@ -385,7 +386,7 @@ def test_a_table_returned_twice_is_written_once(layout):
     )
     [sheet] = merge(page)
     assert sheet.rows == [["Ink"]]
-    [blocks] = main._merge_word_pages([(0, page)])
+    [blocks] = merging._merge_word_pages([(0, page)])
     assert [b.kind for b in blocks] == ["table"]
 
 
@@ -399,7 +400,7 @@ def test_a_table_returned_twice_is_written_once(layout):
 )
 def test_text_in_the_wrong_block_field_is_kept(block, expected_kind):
     assert "Total 500" in all_text(merge(prose_page([block])))
-    [blocks] = main._merge_word_pages([(0, prose_page([block]))])
+    [blocks] = merging._merge_word_pages([(0, prose_page([block]))])
     assert [b.kind for b in blocks] == [expected_kind]
 
 

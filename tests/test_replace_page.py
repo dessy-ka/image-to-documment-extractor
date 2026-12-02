@@ -10,10 +10,11 @@ import pytest
 from docx import Document
 from fastapi.testclient import TestClient
 from PIL import Image
+from test_data_integrity import prose_page, table_page
 
 import main
-from main import MergedDocumentPayload, ProseBlock
-from test_data_integrity import prose_page, table_page
+from extractor import limits
+from extractor.schemas import ProseBlock
 
 HEAD = ["Name", "Qty"]
 
@@ -28,7 +29,7 @@ def _png():
 def api(monkeypatch):
     """A client whose "model" answers with whatever `api.results` holds, by page."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    main._rate_limit_store.clear()
+    limits._rate_limit_store.clear()
 
     class Api:
         client = TestClient(main.app)

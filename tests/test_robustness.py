@@ -10,9 +10,10 @@ from docx import Document
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from PIL import Image
+from test_data_integrity import table_page
 
 import main
-from test_data_integrity import table_page
+from extractor import config, extraction, limits
 
 
 def png(size=(8, 8), mode="RGB"):
@@ -24,7 +25,7 @@ def png(size=(8, 8), mode="RGB"):
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
-    main._rate_limit_store.clear()
+    limits._rate_limit_store.clear()
 
     async def fake(client, sem, idx, name, data, mode):
         return table_page(["A"], [["x"]])
@@ -68,7 +69,7 @@ def test_image_just_over_the_pixel_limit_is_refused(client):
 
 
 def test_one_oversized_file_fails_only_that_page(client):
-    big = b"\x89PNG" + b"0" * (main.MAX_FILE_SIZE_BYTES + 10)
+    big = b"\x89PNG" + b"0" * (config.MAX_FILE_SIZE_BYTES + 10)
     response = extract(client, ("big.png", big), ("ok.png", png()))
     assert response.status_code == 200
     body = response.json()
@@ -141,12 +142,12 @@ def good():
 
 
 def run(client, monkeypatch=None):
-    return asyncio.run(main._extract_single_page(client, asyncio.Semaphore(1), 0, "a.png", b"x", "auto"))
+    return asyncio.run(extraction._extract_single_page(client, asyncio.Semaphore(1), 0, "a.png", b"x", "auto"))
 
 
 @pytest.fixture(autouse=True)
 def quick_retries(monkeypatch):
-    monkeypatch.setattr(main, "RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(extraction, "RETRY_DELAYS", (0, 0))
 
 
 def test_temporary_errors_are_retried():
@@ -180,7 +181,7 @@ def test_timeouts_are_retried():
 
 
 def test_a_timeout_is_set_on_the_client():
-    assert main.GEMINI_TIMEOUT_SECONDS > 0
+    assert config.GEMINI_TIMEOUT_SECONDS > 0
 
 
 def test_temperature_is_not_sent():

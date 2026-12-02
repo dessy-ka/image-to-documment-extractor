@@ -11,13 +11,14 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import main
+from extractor import config, limits
 
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.delenv("TRUST_FORWARDED_FOR", raising=False)
-    main._rate_limit_store.clear()
+    limits._rate_limit_store.clear()
 
 
 def png():
@@ -39,7 +40,7 @@ def test_changing_forwarded_for_does_not_dodge_the_limit(monkeypatch):
     monkeypatch.setattr(main, "_extract_single_page", fake)
     client = TestClient(main.app)
     codes = [post(client, {"X-Forwarded-For": f"10.0.0.{i}"}).status_code for i in range(20)]
-    assert codes.count(429) == 20 - main.RATE_LIMIT_REQUESTS
+    assert codes.count(429) == 20 - config.RATE_LIMIT_REQUESTS
 
 
 def test_forwarded_for_is_used_when_a_proxy_is_trusted(monkeypatch):
@@ -56,7 +57,7 @@ def test_forwarded_for_is_used_when_a_proxy_is_trusted(monkeypatch):
 
 def test_limit_applies_before_the_body_is_read():
     client = TestClient(main.app)
-    main._rate_limit_store["testclient"] = [__import__("time").monotonic()] * main.RATE_LIMIT_REQUESTS
+    limits._rate_limit_store["testclient"] = [__import__("time").monotonic()] * config.RATE_LIMIT_REQUESTS
     response = client.post("/extract", content=b"not even a form", headers={"content-type": "multipart/form-data; boundary=x"})
     assert response.status_code == 429
 
@@ -70,21 +71,21 @@ def test_oversized_request_is_refused_up_front():
 
 
 def test_quiet_clients_are_forgotten(monkeypatch):
-    main._rate_limit_store["old"] = [1.0]
-    monkeypatch.setattr(main.time, "monotonic", lambda: 10_000.0)
+    limits._rate_limit_store["old"] = [1.0]
+    monkeypatch.setattr(limits.time, "monotonic", lambda: 10_000.0)
 
     class R:
         headers = {}
         client = type("C", (), {"host": "new"})()
 
-    main._check_rate_limit(R())
-    assert "old" not in main._rate_limit_store
+    limits._check_rate_limit(R())
+    assert "old" not in limits._rate_limit_store
 
 
 def test_uploads_stay_in_memory():
     from starlette.formparsers import MultiPartParser
 
-    assert MultiPartParser.spool_max_size > main.MAX_FILE_SIZE_BYTES
+    assert MultiPartParser.spool_max_size > config.MAX_FILE_SIZE_BYTES
 
 
 def test_shell_key_beats_the_env_file():

@@ -97,7 +97,16 @@ Then open `http://127.0.0.1:8000` in your browser.
 ## Project Structure
 
 ```text
-├── main.py                      # FastAPI backend, Gemini OCR, merging, & .xlsx/.docx builders
+├── main.py                      # The web app: routes and upload limits
+├── extractor/                   # Backend logic, one job per file
+│   ├── config.py                # Limits, model name, timeouts
+│   ├── schemas.py               # Data shapes shared by the app
+│   ├── limits.py                # Per-client rate limit
+│   ├── text.py                  # Name and text cleaning
+│   ├── images.py                # Image checks and resizing
+│   ├── extraction.py            # Gemini call, retries, error messages
+│   ├── merging.py               # Joining pages; putting a replaced page back
+│   └── exporters.py             # .xlsx and .docx builders
 ├── requirements.txt             # Python dependencies
 ├── requirements-dev.txt         # Test dependencies
 ├── tests/                       # Backend tests (pytest)

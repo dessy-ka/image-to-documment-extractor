@@ -6,7 +6,7 @@ from docx import Document
 from docx.oxml.ns import qn
 
 import main
-from main import MergedDocumentPayload, ProseBlock
+from extractor.schemas import MergedDocumentPayload, ProseBlock
 
 
 def build(blocks):

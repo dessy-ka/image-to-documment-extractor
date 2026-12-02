@@ -18,7 +18,8 @@ flowchart LR
 ```
 
 ### Repository Layout
-- `main.py` — FastAPI application, image validation, concurrent Gemini OCR, batch merging, and in-memory `.xlsx`/`.docx` generators.
+- `main.py` — FastAPI application: routes, upload size middleware and the API-key check.
+- `extractor/` — the backend logic: `config.py` (limits, model, timeouts), `schemas.py` (data shapes), `limits.py` (rate limit), `text.py` (name and text cleaning), `images.py` (image checks), `extraction.py` (Gemini call and retries), `merging.py` (page merging and page replacement), `exporters.py` (`.xlsx`/`.docx` builders).
 - `static/index.html` — Single-file responsive HTML5/Tailwind CSS/Vanilla JS frontend.
 - `static/tailwind.js` — Local Tailwind browser runtime (zero internet, zero compile step).
 - `requirements.txt` — Python package dependencies.
@@ -30,7 +31,9 @@ flowchart LR
 
 ---
 
-## 2. Backend Specifications (`main.py`)
+## 2. Backend Specifications (`main.py` and `extractor/`)
+
+Function names below are unchanged; each now lives in the `extractor/` module named in the layout above.
 
 ### Configuration & Limits
 | Constant | Value | Purpose |
